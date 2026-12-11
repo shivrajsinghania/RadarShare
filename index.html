@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0ea5e9" />
+  <meta name="description" content="RadarShare — Instant P2P file radar, live preview, and air-gapped optical QR beam transfer." />
+  <title>RadarShare — Instant P2P &amp; Live Preview</title>
+
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb orb-1"></div>
+    <div class="ambient-orb orb-2"></div>
+    <div class="ambient-grid"></div>
+  </div>
+
+  <!-- PWA Install Banner -->
+  <div id="install-banner" class="install-banner" hidden>
+    <div class="install-banner-content">
+      <img src="./icons/icon.svg" alt="" class="install-icon" />
+      <div class="install-text">
+        <strong>Install RadarShare</strong>
+        <span>Add to home screen for offline use &amp; OS Share Sheet</span>
+      </div>
+    </div>
+    <div class="install-actions">
+      <button id="install-btn" class="btn btn-primary btn-sm" type="button">Install</button>
+      <button id="install-dismiss-btn" class="btn btn-ghost btn-sm" type="button" aria-label="Dismiss install prompt">Dismiss</button>
+    </div>
+  </div>
+
+  <!-- App Header -->
+  <header class="app-header glass-card">
+    <div class="brand-cluster">
+      <img src="./icons/icon.svg" alt="RadarShare Logo" class="brand-logo" />
+      <div class="brand-titles">
+        <h1>RadarShare</h1>
+        <span class="brand-subtitle">P2P Mesh &amp; Optical Beam</span>
+      </div>
+    </div>
+
+    <div class="header-controls">
+      <div class="input-group">
+        <label for="device-name-input" class="sr-only">Device Name</label>
+        <input
+          id="device-name-input"
+          class="input-field"
+          type="text"
+          maxlength="28"
+          placeholder="Device Name"
+          autocomplete="off"
+        />
+      </div>
+
+      <div class="input-group room-group">
+        <label for="room-code-input" class="sr-only">Radar Room Code</label>
+        <input
+          id="room-code-input"
+          class="input-field input-code"
+          type="text"
+          maxlength="24"
+          placeholder="Room Code"
+          autocomplete="off"
+        />
+        <button id="join-room-btn" class="btn btn-primary" type="button">Join Room</button>
+      </div>
+
+      <button id="offline-sdp-btn" class="btn btn-secondary" type="button" title="Manual Offline WebRTC SDP Pairing">
+        Direct SDP
+      </button>
+
+      <div id="connection-status-pill" class="status-pill status-connecting" role="status" aria-live="polite">
+        <span class="status-dot"></span>
+        <span class="status-label">Initializing</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Navigation Tabs (Top on Desktop, Bottom Bar on Mobile) -->
+  <nav class="app-nav" aria-label="Primary Modes">
+    <button id="tab-radar" class="nav-tab active" data-tab="radar" type="button" aria-selected="true">
+      <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9" />
+        <circle cx="12" cy="12" r="5" />
+        <circle cx="12" cy="12" r="1.5" fill="currentColor" />
+        <path d="M12 12 L18.5 5.5" />
+      </svg>
+      <span>Radar Mesh</span>
+    </button>
+    <button id="tab-optical" class="nav-tab" data-tab="optical" type="button" aria-selected="false">
+      <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="3" width="7" height="7" rx="1" />
+        <rect x="14" y="3" width="7" height="7" rx="1" />
+        <rect x="3" y="14" width="7" height="7" rx="1" />
+        <path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 19h2v2h-2zM19 14h2v2h-2z" />
+      </svg>
+      <span>Optical QR Beam</span>
+    </button>
+  </nav>
+
+  <!-- Main Workspace -->
+  <main class="app-main">
+    <!-- RADAR PANEL -->
+    <section id="panel-radar" class="panel active" aria-labelledby="tab-radar">
+      <div class="radar-layout">
+        <!-- Left / Top Column: Drop Zone & Telemetry -->
+        <div class="radar-primary-col">
+          <div id="drop-zone" class="drop-zone glass-card" tabindex="0" role="button" aria-label="Drop files or click to select files">
+            <input id="file-input" type="file" multiple hidden />
+            <div class="radar-rings" aria-hidden="true">
+              <span class="ring r1"></span>
+              <span class="ring r2"></span>
+              <span class="ring r3"></span>
+              <div class="radar-core">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+              </div>
+            </div>
+            <h2 class="drop-title">Drop files to broadcast</h2>
+            <p class="drop-subtitle">Or tap to browse • Instant WebRTC DataChannel &amp; Live Preview</p>
+          </div>
+
+          <!-- Queued File Bar (Hidden initially) -->
+          <div id="queued-file-bar" class="queued-bar glass-card" hidden>
+            <div class="queued-info-wrap">
+              <span class="queued-badge">READY</span>
+              <div id="queued-file-info" class="queued-file-info">No file selected</div>
+            </div>
+            <div class="queued-actions">
+              <button id="clear-file-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+              <button id="broadcast-btn" class="btn btn-primary" type="button">Broadcast to Selected</button>
+            </div>
+          </div>
+
+          <!-- Received Files Inbox (No Auto-Preview; clean Preview & Save buttons) -->
+          <section id="received-section" class="received-section glass-card" aria-label="Received Files" hidden>
+            <div class="section-header">
+              <h3>Received Files</h3>
+              <button id="received-clear-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+            </div>
+            <div id="received-list" class="received-list"></div>
+          </section>
+
+          <!-- Live Telemetry Section -->
+          <section class="telemetry-section glass-card" aria-label="Transfer Telemetry">
+            <div class="section-header">
+              <h3>Live Transfer Telemetry</h3>
+              <div id="telemetry-summary" class="telemetry-summary">Idle • 0 active transfers</div>
+            </div>
+            <div id="telemetry-grid" class="telemetry-grid"></div>
+          </section>
+        </div>
+
+        <!-- Right / Bottom Column: Nearby Radar Peers -->
+        <aside class="radar-peers-col glass-card" aria-label="Nearby Peers">
+          <div class="section-header">
+            <div class="peer-header-title">
+              <h3>Nearby Radar</h3>
+              <span id="peer-count" class="count-badge">0</span>
+            </div>
+            <button id="select-all-peers-btn" class="btn btn-ghost btn-sm" type="button">Select All</button>
+          </div>
+
+          <div id="radar-empty-state" class="empty-state">
+            <div class="empty-pulse" aria-hidden="true"></div>
+            <p>Scanning room for nearby devices…</p>
+            <small>Open RadarShare on another device in the same room or use Direct SDP.</small>
+          </div>
+
+          <div id="radar-list" class="radar-list" role="list"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- OPTICAL QR BEAM PANEL -->
+    <section id="panel-optical" class="panel" aria-labelledby="tab-optical" hidden>
+      <div class="optical-container glass-card">
+        <div class="optical-header">
+          <div>
+            <h2>Optical QR Beam</h2>
+            <p class="optical-subtitle">100% air-gapped screen-to-camera file transfer using animated QR fountains</p>
+          </div>
+          <div class="segmented-control" role="tablist" aria-label="Optical Beam Mode">
+            <button id="optical-mode-send" class="seg-btn active" type="button" role="tab" aria-selected="true">Transmit</button>
+            <button id="optical-mode-receive" class="seg-btn" type="button" role="tab" aria-selected="false">Receive</button>
+          </div>
+        </div>
+
+        <!-- Optical Sender View -->
+        <div id="optical-sender-view" class="optical-view">
+          <div class="optical-split">
+            <div class="optical-controls-col">
+              <input id="optical-file-input" type="file" hidden />
+              <div class="optical-file-picker">
+                <button id="optical-drop-btn" class="btn btn-secondary btn-block" type="button">Choose File for Optical Beam</button>
+                <div id="optical-file-info" class="optical-file-info">No file loaded</div>
+              </div>
+
+              <div class="slider-group">
+                <div class="slider-label">
+                  <label for="optical-fps-slider">Frame Rate</label>
+                  <span id="optical-fps-value" class="mono-val">8 FPS</span>
+                </div>
+                <input id="optical-fps-slider" type="range" min="2" max="20" value="8" />
+              </div>
+
+              <div class="slider-group">
+                <div class="slider-label">
+                  <label for="optical-chunk-slider">Chunk Payload</label>
+                  <span id="optical-chunk-value" class="mono-val">220 B</span>
+                </div>
+                <input id="optical-chunk-slider" type="range" min="80" max="500" step="20" value="220" />
+              </div>
+
+              <div class="optical-btn-row">
+                <button id="optical-start-btn" class="btn btn-primary" type="button">Start Beam</button>
+                <button id="optical-stop-btn" class="btn btn-danger" type="button" disabled>Stop</button>
+              </div>
+
+              <div id="optical-send-status" class="status-box">Select a file and press Start Beam.</div>
+            </div>
+
+            <div class="optical-stage-col">
+              <div class="qr-canvas-frame">
+                <canvas id="optical-canvas" width="360" height="360"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Optical Receiver View -->
+        <div id="optical-receiver-view" class="optical-view" hidden>
+          <div class="optical-split">
+            <div class="optical-stage-col">
+              <div class="camera-frame">
+                <video id="optical-video" playsinline muted autoplay></video>
+                <canvas id="optical-scan-canvas" hidden></canvas>
+                <div class="scan-reticle" aria-hidden="true"></div>
+              </div>
+            </div>
+
+            <div class="optical-controls-col">
+              <div class="optical-btn-row">
+                <button id="optical-cam-start-btn" class="btn btn-primary" type="button">Start Camera</button>
+                <button id="optical-cam-stop-btn" class="btn btn-danger" type="button" disabled>Stop Camera</button>
+              </div>
+
+              <div id="optical-recv-status" class="status-box">Point camera at a transmitting RadarShare QR beam.</div>
+
+              <div class="packet-grid-wrap">
+                <span class="packet-grid-label">Packet Reception Matrix</span>
+                <div id="optical-packet-grid" class="optical-packet-grid"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Offline Direct SDP Modal -->
+  <div id="sdp-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sdp-modal-title" hidden>
+    <div class="modal-card glass-card sdp-modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="sdp-modal-title">Direct Offline WebRTC (SDP)</h2>
+          <p class="modal-subtitle">Connect two browsers without a signaling server by exchanging SDP blobs.</p>
+        </div>
+        <button id="sdp-close-btn" class="btn btn-ghost btn-icon" type="button" aria-label="Close Direct SDP modal">&times;</button>
+      </div>
+
+      <div class="modal-body sdp-body">
+        <div id="sdp-status-text" class="status-box">Ready for manual peer pairing.</div>
+
+        <div class="sdp-step">
+          <div class="sdp-step-head">
+            <h3>1. Initiator — Create Offer</h3>
+            <button id="sdp-create-offer-btn" class="btn btn-primary btn-sm" type="button">Create Offer</button>
+          </div>
+          <textarea id="sdp-offer-output" class="sdp-textarea" rows="3" readonly placeholder="Generated Offer SDP will appear here…"></textarea>
+          <button id="sdp-copy-offer-btn" class="btn btn-secondary btn-sm" type="button">Copy Offer</button>
+        </div>
+
+        <div class="sdp-step">
+          <div class="sdp-step-head">
+            <h3>2. Paste Remote Offer or Answer</h3>
+            <button id="sdp-accept-remote-btn" class="btn btn-primary btn-sm" type="button">Accept Remote SDP</button>
+          </div>
+          <textarea id="sdp-remote-input" class="sdp-textarea" rows="3" placeholder="Paste Offer (if responder) or Answer (if initiator) here…"></textarea>
+        </div>
+
+        <div class="sdp-step">
+          <div class="sdp-step-head">
+            <h3>3. Responder — Answer Output</h3>
+            <button id="sdp-copy-answer-btn" class="btn btn-secondary btn-sm" type="button">Copy Answer</button>
+          </div>
+          <textarea id="sdp-answer-output" class="sdp-textarea" rows="3" readonly placeholder="Generated Answer SDP will appear here for the initiator…"></textarea>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Screen Live Preview Modal -->
+  <div id="preview-modal" class="modal-backdrop preview-backdrop" role="dialog" aria-modal="true" aria-labelledby="preview-filename" hidden>
+    <div class="preview-shell glass-card">
+      <header class="preview-header">
+        <div class="preview-meta">
+          <h2 id="preview-filename" class="preview-title">filename.ext</h2>
+          <div class="preview-badges">
+            <span id="preview-filesize" class="meta-pill">0 KB</span>
+            <span id="preview-sender-name" class="meta-pill">From Peer</span>
+            <span id="preview-sha256" class="meta-pill mono-val" title="SHA-256 Integrity Digest">SHA-256: pending</span>
+          </div>
+        </div>
+
+        <div class="preview-actions">
+          <div id="preview-zoom-controls" class="zoom-controls"></div>
+          <button id="preview-save-btn" class="btn btn-primary" type="button">Save File</button>
+          <button id="preview-close-btn" class="btn btn-ghost btn-icon" type="button" aria-label="Close preview">&times;</button>
+        </div>
+      </header>
+
+      <div id="preview-stage" class="preview-stage"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Lightweight Signaling Script (other libs lazy-loaded on demand) -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
+
+  <!-- Main App Entry -->
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
