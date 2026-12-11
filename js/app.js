@@ -1,34 +1,34 @@
 /**
  * RadarShare — Main Application Orchestrator
  * Wires WebRTCMesh, PreviewEngine, TelemetryDashboard, OpticalBeam,
- * PWA Install/SW, and Web Share Target IndexedDB consumption.
+ * PWA Install/SW, Pair QR Modal, and Web Share Target consumption.
  */
 
-import { WebRTCMesh, detectDeviceName } from './webrtc-mesh.js';
+import { WebRTCMesh, detectDeviceName, detectAutoRoomCode } from './webrtc-mesh.js';
 import { PreviewEngine } from './preview-engine.js';
 import { TelemetryDashboard, formatBytes } from './telemetry.js';
 import { OpticalBeam } from './optical-beam.js';
 
 const STORAGE_KEYS = {
   DEVICE_NAME: 'radarshare.deviceName',
-  ROOM_CODE: 'radarshare.roomCode',
 };
 
 const SHARE_DB_NAME = 'radarshare-share-db';
 const SHARE_STORE_NAME = 'shared-files';
+const QRCODE_CDN = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js';
 
 // ---------------------------------------------------------------------------
 // DOM References
 // ---------------------------------------------------------------------------
 
 const el = {
-  // Install banner
   installBanner: document.getElementById('install-banner'),
   installBtn: document.getElementById('install-btn'),
   installDismissBtn: document.getElementById('install-dismiss-btn'),
 
-  // Header
   deviceNameInput: document.getElementById('device-name-input'),
+  pairQrBtn: document.getElementById('pair-qr-btn'),
+  emptyQrBtn: document.getElementById('empty-qr-btn'),
   roomCodeInput: document.getElementById('room-code-input'),
   joinRoomBtn: document.getElementById('join-room-btn'),
   copyRoomLinkBtn: document.getElementById('copy-room-link-btn'),
@@ -36,13 +36,11 @@ const el = {
   offlineSdpBtn: document.getElementById('offline-sdp-btn'),
   statusPill: document.getElementById('connection-status-pill'),
 
-  // Navigation
   tabRadar: document.getElementById('tab-radar'),
   tabOptical: document.getElementById('tab-optical'),
   panelRadar: document.getElementById('panel-radar'),
   panelOptical: document.getElementById('panel-optical'),
 
-  // Radar & Drop Zone
   dropZone: document.getElementById('drop-zone'),
   fileInput: document.getElementById('file-input'),
   queuedFileBar: document.getElementById('queued-file-bar'),
@@ -57,11 +55,16 @@ const el = {
   selectAllPeersBtn: document.getElementById('select-all-peers-btn'),
   peerCount: document.getElementById('peer-count'),
 
-  // Telemetry
+  telemetrySection: document.getElementById('telemetry-section'),
   telemetrySummary: document.getElementById('telemetry-summary'),
   telemetryGrid: document.getElementById('telemetry-grid'),
 
-  // Direct SDP Modal
+  pairModal: document.getElementById('pair-modal'),
+  pairCloseBtn: document.getElementById('pair-close-btn'),
+  pairQrCanvas: document.getElementById('pair-qr-canvas'),
+  pairLinkInput: document.getElementById('pair-link-input'),
+  pairCopyBtn: document.getElementById('pair-copy-btn'),
+
   sdpModal: document.getElementById('sdp-modal'),
   sdpCloseBtn: document.getElementById('sdp-close-btn'),
   sdpCreateOfferBtn: document.getElementById('sdp-create-offer-btn'),
@@ -73,7 +76,6 @@ const el = {
   sdpCopyAnswerBtn: document.getElementById('sdp-copy-answer-btn'),
   sdpStatusText: document.getElementById('sdp-status-text'),
 
-  // Preview Modal
   previewModal: document.getElementById('preview-modal'),
   previewStage: document.getElementById('preview-stage'),
   previewFilename: document.getElementById('preview-filename'),
@@ -84,7 +86,6 @@ const el = {
   previewCloseBtn: document.getElementById('preview-close-btn'),
   previewZoomControls: document.getElementById('preview-zoom-controls'),
 
-  // Optical Beam
   optical: {
     modeSendBtn: document.getElementById('optical-mode-send'),
     modeRecvBtn: document.getElementById('optical-mode-receive'),
@@ -124,10 +125,11 @@ const state = {
   activeTelemetryKeys: new Set(),
   deferredInstallPrompt: null,
   isBroadcasting: false,
+  currentRoom: 'NEARBY',
 };
 
 // ---------------------------------------------------------------------------
-// Toast Helper
+// Helpers
 // ---------------------------------------------------------------------------
 
 function showToast(message, type = 'info') {
@@ -139,12 +141,41 @@ function showToast(message, type = 'info') {
 
   setTimeout(() => {
     toast.classList.add('toast-leaving');
-    setTimeout(() => toast.remove(), 260);
-  }, 3600);
+    setTimeout(() => toast.remove(), 220);
+  }, 3400);
+}
+
+function loadScriptOnce(src) {
+  return new Promise((resolve, reject) => {
+    if (document.querySelector(`script[src="${src}"]`)) {
+      resolve();
+      return;
+    }
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error(`Failed to load ${src}`));
+    document.head.appendChild(s);
+  });
+}
+
+function getRoomShareUrl() {
+  return `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(state.currentRoom)}`;
+}
+
+async function copyText(text, label) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(`${label} copied`, 'success');
+  } catch {
+    showToast(`Could not copy ${label}`, 'error');
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Core Module Initialization
+// Core Modules
 // ---------------------------------------------------------------------------
 
 const previewEngine = new PreviewEngine({
@@ -174,9 +205,9 @@ const opticalBeam = new OpticalBeam({
       mimeType,
       sha256,
       verified: true,
-      senderName: senderName || 'Optical Light-Beam',
+      senderName: senderName || 'Optical QR Beam',
     });
-    showToast(`Optical beam received: ${fileName}`, 'success');
+    showToast(`Received ${fileName} via Optical QR`, 'success');
   },
   onToast: (msg, type) => showToast(msg, type),
 });
@@ -184,16 +215,15 @@ const opticalBeam = new OpticalBeam({
 const initialDeviceName =
   localStorage.getItem(STORAGE_KEYS.DEVICE_NAME) || detectDeviceName();
 const urlRoom = new URLSearchParams(window.location.search).get('room');
-const initialRoomCode =
-  urlRoom || localStorage.getItem(STORAGE_KEYS.ROOM_CODE) || 'RADAR-101';
+state.currentRoom = (urlRoom || 'NEARBY').trim().toUpperCase();
 
 el.deviceNameInput.value = initialDeviceName;
-el.roomCodeInput.value = initialRoomCode;
-if (el.emptyRoomLabel) el.emptyRoomLabel.textContent = initialRoomCode;
+if (el.roomCodeInput) el.roomCodeInput.value = state.currentRoom;
+if (el.emptyRoomLabel) el.emptyRoomLabel.textContent = state.currentRoom;
 
 const mesh = new WebRTCMesh({
   deviceName: initialDeviceName,
-  roomCode: initialRoomCode,
+  roomCode: state.currentRoom,
   onPeersChanged: (peers) => renderPeers(peers),
   onStatusChange: (status, message) => updateConnectionStatus(status, message),
   onPeerRouteInfo: (peerId, routeType) => {
@@ -201,6 +231,8 @@ const mesh = new WebRTCMesh({
     renderPeers(mesh.getPeers());
   },
   onTransferProgress: ({ transferId, peerId, bytesTransferred, totalBytes, direction, routeType }) => {
+    if (el.telemetrySection) el.telemetrySection.hidden = false;
+
     const key = `${transferId}:${peerId}`;
     if (!state.activeTelemetryKeys.has(key)) {
       state.activeTelemetryKeys.add(key);
@@ -209,7 +241,7 @@ const mesh = new WebRTCMesh({
       const fileName =
         incoming?.fileName ||
         state.queuedFiles.find((f) => f.size === totalBytes)?.name ||
-        'Incoming File';
+        'File Transfer';
 
       telemetry.startTransfer({
         transferId,
@@ -231,6 +263,7 @@ const mesh = new WebRTCMesh({
     }
   },
   onFileReceived: ({ blob, fileName, fileSize, mimeType, sha256, verified, senderName, transferId, peerId }) => {
+    if (el.telemetrySection) el.telemetrySection.hidden = false;
     const key = `${transferId}:${peerId}`;
     state.activeTelemetryKeys.delete(key);
     telemetry.completeTransfer({ transferId, peerId, totalBytes: fileSize });
@@ -246,7 +279,7 @@ const mesh = new WebRTCMesh({
     });
 
     if (verified === false) {
-      showToast(`Warning: SHA-256 mismatch on ${fileName}`, 'error');
+      showToast(`Checksum mismatch on ${fileName}`, 'error');
     } else {
       showToast(`Received ${fileName} from ${senderName}`, 'success');
     }
@@ -254,15 +287,13 @@ const mesh = new WebRTCMesh({
 });
 
 // ---------------------------------------------------------------------------
-// Connection Status Pill
+// Connection Status
 // ---------------------------------------------------------------------------
 
 function updateConnectionStatus(status, message) {
   if (!el.statusPill) return;
   const label = el.statusPill.querySelector('.status-label');
-  if (label) {
-    label.textContent = message || status;
-  }
+  if (label) label.textContent = message || status;
   el.statusPill.classList.remove('status-connecting', 'status-ready', 'status-offline');
   if (status === 'ready') {
     el.statusPill.classList.add('status-ready');
@@ -274,7 +305,7 @@ function updateConnectionStatus(status, message) {
 }
 
 // ---------------------------------------------------------------------------
-// Nearby Peers Radar Rendering
+// Devices List Rendering
 // ---------------------------------------------------------------------------
 
 function getDeviceGlyph(name = '') {
@@ -288,7 +319,6 @@ function getDeviceGlyph(name = '') {
 function renderPeers(peers) {
   const activeIds = new Set(peers.map((p) => p.peerId));
 
-  // Auto-select newly discovered peers; prune disconnected ones
   for (const id of activeIds) {
     if (!state.knownPeerIds.has(id)) {
       state.knownPeerIds.add(id);
@@ -304,36 +334,51 @@ function renderPeers(peers) {
 
   el.peerCount.textContent = String(peers.length);
   el.radarEmptyState.hidden = peers.length > 0;
+  if (el.selectAllPeersBtn) {
+    el.selectAllPeersBtn.hidden = peers.length < 2;
+  }
   el.radarList.innerHTML = '';
 
   peers.forEach((peer) => {
     const isSelected = state.selectedPeerIds.has(peer.peerId);
+    const isReady = peer.open;
+
     const card = document.createElement('button');
     card.type = 'button';
     card.className = `peer-card${isSelected ? ' selected' : ''}`;
     card.setAttribute('role', 'listitem');
     card.setAttribute('aria-pressed', String(isSelected));
 
-    const routeLabel =
-      peer.routeType === 'lan'
-        ? 'LOCAL LAN'
-        : peer.routeType === 'wan'
-        ? 'P2P WAN'
-        : 'P2P READY';
-    const routeClass = peer.routeType === 'lan' ? 'badge-lan' : 'badge-p2p';
+    let badgeLabel = 'Connecting…';
+    let badgeClass = '';
+    if (isReady) {
+      badgeLabel = peer.routeType === 'lan' ? 'Local Wi-Fi' : 'Connected';
+      badgeClass = peer.routeType === 'lan' ? 'badge-lan' : 'badge-lan';
+    }
 
     card.innerHTML = `
       <div class="peer-avatar" aria-hidden="true">${getDeviceGlyph(peer.deviceName)}</div>
       <div class="peer-info">
         <div class="peer-name"></div>
         <div class="peer-meta">
-          <span class="peer-badge ${routeClass}">${routeLabel}</span>
-          <span class="peer-transport">${peer.transport === 'direct-sdp' ? 'Direct SDP' : 'WebRTC Mesh'}</span>
+          <span class="peer-badge ${badgeClass}">${badgeLabel}</span>
         </div>
       </div>
       <div class="peer-check" aria-hidden="true">${isSelected ? '✓' : ''}</div>
     `;
     card.querySelector('.peer-name').textContent = peer.deviceName || 'Nearby Device';
+
+    if (!isReady) {
+      const retrySpan = document.createElement('span');
+      retrySpan.className = 'link-btn';
+      retrySpan.textContent = 'Retry';
+      retrySpan.addEventListener('click', (e) => {
+        e.stopPropagation();
+        mesh.retryPeerConnection(peer.peerId);
+        showToast(`Retrying connection to ${peer.deviceName}…`, 'info');
+      });
+      card.querySelector('.peer-meta').appendChild(retrySpan);
+    }
 
     card.addEventListener('click', () => {
       if (state.selectedPeerIds.has(peer.peerId)) {
@@ -353,34 +398,49 @@ function renderPeers(peers) {
 }
 
 function updateSelectAllButton(peers) {
-  if (!el.selectAllPeersBtn) return;
-  if (peers.length === 0) {
-    el.selectAllPeersBtn.disabled = true;
-    el.selectAllPeersBtn.textContent = 'Select All';
-    return;
-  }
-  el.selectAllPeersBtn.disabled = false;
+  if (!el.selectAllPeersBtn || peers.length < 2) return;
   const allSelected = peers.every((p) => state.selectedPeerIds.has(p.peerId));
   el.selectAllPeersBtn.textContent = allSelected ? 'Deselect All' : 'Select All';
 }
 
 function updateBroadcastButton() {
   if (!el.broadcastBtn) return;
+  const peers = mesh.getPeers();
+  const readySelected = peers.filter(
+    (p) => p.open && state.selectedPeerIds.has(p.peerId)
+  );
+  const anySelected = state.selectedPeerIds.size > 0;
   const hasFiles = state.queuedFiles.length > 0;
-  const targetCount = state.selectedPeerIds.size;
-  el.broadcastBtn.disabled = state.isBroadcasting || !hasFiles || targetCount === 0;
-  el.broadcastBtn.textContent = state.isBroadcasting
-    ? 'Broadcasting…'
-    : targetCount > 0
-    ? `Send to ${targetCount} Device${targetCount > 1 ? 's' : ''}`
-    : 'Select a Device';
+
+  if (state.isBroadcasting) {
+    el.broadcastBtn.disabled = true;
+    el.broadcastBtn.textContent = 'Sending…';
+  } else if (!hasFiles) {
+    el.broadcastBtn.disabled = true;
+    el.broadcastBtn.textContent = 'Send';
+  } else if (readySelected.length === 1) {
+    el.broadcastBtn.disabled = false;
+    el.broadcastBtn.textContent = `Send to ${readySelected[0].deviceName}`;
+  } else if (readySelected.length > 1) {
+    el.broadcastBtn.disabled = false;
+    el.broadcastBtn.textContent = `Send to ${readySelected.length} Devices`;
+  } else if (anySelected) {
+    el.broadcastBtn.disabled = true;
+    el.broadcastBtn.textContent = 'Connecting device…';
+  } else {
+    el.broadcastBtn.disabled = true;
+    el.broadcastBtn.textContent = 'Select a Device';
+  }
 }
+
+// ---------------------------------------------------------------------------
+// Received Files Inbox (Clean Preview & Save buttons)
+// ---------------------------------------------------------------------------
 
 function addReceivedFile(entry) {
   state.receivedFiles.unshift({
     ...entry,
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    receivedAt: new Date(),
   });
   renderReceivedFiles();
 }
@@ -414,7 +474,7 @@ function renderReceivedFiles() {
 
     const subEl = document.createElement('div');
     subEl.className = 'received-sub';
-    const verifiedTag = item.verified === false ? ' • ⚠ Checksum mismatch' : ' • ✓ Lossless';
+    const verifiedTag = item.verified === false ? ' • Checksum mismatch' : ' • Full Quality';
     subEl.textContent = `${formatBytes(item.fileSize)} • From ${item.senderName || 'Peer'}${verifiedTag}`;
 
     meta.appendChild(nameEl);
@@ -425,7 +485,7 @@ function renderReceivedFiles() {
 
     const previewBtn = document.createElement('button');
     previewBtn.type = 'button';
-    previewBtn.className = 'btn btn-primary btn-sm';
+    previewBtn.className = 'btn btn-primary btn-xs';
     previewBtn.textContent = 'Preview';
     previewBtn.addEventListener('click', () => {
       previewEngine.openPreview({
@@ -440,7 +500,7 @@ function renderReceivedFiles() {
 
     const saveBtn = document.createElement('button');
     saveBtn.type = 'button';
-    saveBtn.className = 'btn btn-secondary btn-sm';
+    saveBtn.className = 'btn btn-secondary btn-xs';
     saveBtn.textContent = 'Save';
     saveBtn.addEventListener('click', () => downloadBlob(item.blob, item.fileName));
 
@@ -454,7 +514,7 @@ function renderReceivedFiles() {
 }
 
 // ---------------------------------------------------------------------------
-// File Queue & 1-to-Many Broadcast
+// File Queue & Send
 // ---------------------------------------------------------------------------
 
 function queueFiles(fileList) {
@@ -466,16 +526,10 @@ function queueFiles(fileList) {
   const summary =
     incoming.length === 1
       ? `${incoming[0].name} (${formatBytes(incoming[0].size)})`
-      : `${incoming.length} files queued (${formatBytes(totalBytes)})`;
+      : `${incoming.length} files (${formatBytes(totalBytes)})`;
 
   el.queuedFileInfo.textContent = summary;
   el.queuedFileBar.hidden = false;
-
-  // Also pass single file to Optical Beam sender convenience
-  if (incoming.length === 1) {
-    opticalBeam.setSenderFile(incoming[0]);
-  }
-
   updateBroadcastButton();
 }
 
@@ -489,31 +543,39 @@ function clearQueuedFiles() {
 
 async function handleBroadcast() {
   if (state.isBroadcasting || !state.queuedFiles.length) return;
-  const targetPeerIds = [...state.selectedPeerIds];
-  if (!targetPeerIds.length) {
-    showToast('Select at least one nearby device first.', 'info');
+  const readyPeerIds = mesh
+    .getPeers()
+    .filter((p) => p.open && state.selectedPeerIds.has(p.peerId))
+    .map((p) => p.peerId);
+
+  if (!readyPeerIds.length) {
+    showToast('Wait for a device to connect first.', 'info');
     return;
   }
 
   state.isBroadcasting = true;
+  if (el.telemetrySection) el.telemetrySection.hidden = false;
   updateBroadcastButton();
 
   try {
     for (const file of state.queuedFiles) {
-      const results = await mesh.broadcastFile(file, targetPeerIds);
+      const results = await mesh.broadcastFile(file, readyPeerIds);
       for (const res of results) {
         if (res.status === 'fulfilled') {
           const { transferId, peerId } = res.value;
           state.activeTelemetryKeys.delete(`${transferId}:${peerId}`);
           telemetry.completeTransfer({ transferId, peerId, totalBytes: file.size });
         } else {
-          showToast(`Failed sending ${file.name} to a peer`, 'error');
+          showToast(`Transfer failed for ${file.name}`, 'error');
         }
       }
     }
-    showToast(`Broadcast complete (${state.queuedFiles.length} file${state.queuedFiles.length > 1 ? 's' : ''})`, 'success');
+    showToast(
+      `Sent ${state.queuedFiles.length} file${state.queuedFiles.length > 1 ? 's' : ''}`,
+      'success'
+    );
   } catch (err) {
-    showToast(err?.message || 'Broadcast failed', 'error');
+    showToast(err?.message || 'Send failed', 'error');
   } finally {
     state.isBroadcasting = false;
     updateBroadcastButton();
@@ -521,78 +583,121 @@ async function handleBroadcast() {
 }
 
 // ---------------------------------------------------------------------------
-// Direct Offline SDP Modal Wiring
+// Pair QR Modal ("Open on Phone")
+// ---------------------------------------------------------------------------
+
+async function openPairModal() {
+  if (!el.pairModal) return;
+  el.pairModal.hidden = false;
+  const url = getRoomShareUrl();
+  if (el.pairLinkInput) el.pairLinkInput.value = url;
+  if (el.roomCodeInput) el.roomCodeInput.value = state.currentRoom;
+  await renderPairQr(url);
+}
+
+function closePairModal() {
+  if (el.pairModal) el.pairModal.hidden = true;
+}
+
+async function renderPairQr(url) {
+  const canvas = el.pairQrCanvas;
+  if (!canvas) return;
+
+  try {
+    if (typeof window.qrcode !== 'function') {
+      await loadScriptOnce(QRCODE_CDN);
+    }
+    const qr = window.qrcode(0, 'M');
+    qr.addData(url);
+    qr.make();
+
+    const ctx = canvas.getContext('2d');
+    const size = canvas.width;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, size, size);
+
+    const count = qr.getModuleCount();
+    const quiet = 2;
+    const cell = Math.floor(size / (count + quiet * 2));
+    const offset = Math.floor((size - cell * (count + quiet * 2)) / 2);
+
+    ctx.fillStyle = '#09090b';
+    for (let r = 0; r < count; r++) {
+      for (let c = 0; c < count; c++) {
+        if (qr.isDark(r, c)) {
+          ctx.fillRect(offset + (c + quiet) * cell, offset + (r + quiet) * cell, cell, cell);
+        }
+      }
+    }
+  } catch {
+    // QR failed offline before cached; link input still visible
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Direct Offline SDP Modal
 // ---------------------------------------------------------------------------
 
 function openSdpModal() {
   el.sdpModal.hidden = false;
-  el.sdpModal.classList.add('is-open');
 }
 
 function closeSdpModal() {
-  el.sdpModal.classList.remove('is-open');
   el.sdpModal.hidden = true;
 }
 
-async function copyText(text, label) {
-  if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
-    showToast(`${label} copied to clipboard`, 'success');
-  } catch {
-    showToast(`Could not copy ${label}`, 'error');
-  }
-}
+function wireModals() {
+  el.pairQrBtn?.addEventListener('click', openPairModal);
+  el.emptyQrBtn?.addEventListener('click', openPairModal);
+  el.pairCloseBtn?.addEventListener('click', closePairModal);
+  el.pairModal?.addEventListener('click', (e) => {
+    if (e.target === el.pairModal) closePairModal();
+  });
+  el.pairCopyBtn?.addEventListener('click', () => copyText(getRoomShareUrl(), 'Link'));
 
-function wireSdpModal() {
-  el.offlineSdpBtn.addEventListener('click', openSdpModal);
-  el.sdpCloseBtn.addEventListener('click', closeSdpModal);
-  el.sdpModal.addEventListener('click', (e) => {
+  el.offlineSdpBtn?.addEventListener('click', openSdpModal);
+  el.sdpCloseBtn?.addEventListener('click', closeSdpModal);
+  el.sdpModal?.addEventListener('click', (e) => {
     if (e.target === el.sdpModal) closeSdpModal();
   });
 
-  el.sdpCreateOfferBtn.addEventListener('click', async () => {
+  el.sdpCreateOfferBtn?.addEventListener('click', async () => {
     try {
-      el.sdpStatusText.textContent = 'Gathering local ICE candidates…';
-      const offer = await mesh.createDirectOffer();
-      el.sdpOfferOutput.value = offer;
-      el.sdpStatusText.textContent = 'Offer ready! Copy and send it to the other device.';
+      el.sdpStatusText.textContent = 'Generating offer…';
+      el.sdpOfferOutput.value = await mesh.createDirectOffer();
+      el.sdpStatusText.textContent = 'Offer ready. Copy it to the other device.';
     } catch (err) {
-      el.sdpStatusText.textContent = `Offer failed: ${err.message}`;
+      el.sdpStatusText.textContent = `Error: ${err.message}`;
     }
   });
 
-  el.sdpCopyOfferBtn.addEventListener('click', () =>
-    copyText(el.sdpOfferOutput.value, 'Offer SDP')
+  el.sdpCopyOfferBtn?.addEventListener('click', () =>
+    copyText(el.sdpOfferOutput.value, 'Offer')
   );
 
-  el.sdpAcceptRemoteBtn.addEventListener('click', async () => {
+  el.sdpAcceptRemoteBtn?.addEventListener('click', async () => {
     const raw = el.sdpRemoteInput.value.trim();
     if (!raw) return;
-
     try {
-      el.sdpStatusText.textContent = 'Processing remote SDP…';
-      // Peek to see if offer or answer
       const decoded = JSON.parse(atob(raw));
       if (decoded?.sdp?.type === 'offer') {
-        const answer = await mesh.acceptDirectOfferAndCreateAnswer(raw);
-        el.sdpAnswerOutput.value = answer;
-        el.sdpStatusText.textContent = 'Answer generated! Copy and send it back to the initiator.';
+        el.sdpAnswerOutput.value = await mesh.acceptDirectOfferAndCreateAnswer(raw);
+        el.sdpStatusText.textContent = 'Answer ready. Copy it back to Device A.';
       } else if (decoded?.sdp?.type === 'answer') {
         await mesh.acceptDirectAnswer(raw);
-        el.sdpStatusText.textContent = 'Direct P2P connection established!';
-        showToast('Direct Offline P2P connected!', 'success');
+        el.sdpStatusText.textContent = 'Connected!';
+        showToast('Devices paired directly!', 'success');
         closeSdpModal();
       } else {
-        throw new Error('Unrecognized SDP payload');
+        throw new Error('Invalid pairing code');
       }
     } catch (err) {
-      el.sdpStatusText.textContent = `SDP error: ${err.message}`;
+      el.sdpStatusText.textContent = `Error: ${err.message}`;
     }
   });
 
-  el.sdpCopyAnswerBtn.addEventListener('click', () =>
-    copyText(el.sdpAnswerOutput.value, 'Answer SDP')
+  el.sdpCopyAnswerBtn?.addEventListener('click', () =>
+    copyText(el.sdpAnswerOutput.value, 'Answer')
   );
 }
 
@@ -612,13 +717,11 @@ function switchTab(tab) {
   el.panelOptical.hidden = isRadar;
   el.panelOptical.classList.toggle('active', !isRadar);
 
-  if (isRadar) {
-    opticalBeam.stopAll();
-  }
+  if (isRadar) opticalBeam.stopAll();
 }
 
 // ---------------------------------------------------------------------------
-// Web Share Target Consumption (IndexedDB populated by sw.js)
+// Web Share Target Consumption
 // ---------------------------------------------------------------------------
 
 function openShareDB() {
@@ -668,30 +771,23 @@ async function consumeSharedFilesIfPresent() {
       }
       if (!files.length && (record.text || record.url || record.title)) {
         const body = [record.title, record.text, record.url].filter(Boolean).join('\n\n');
-        files.push(
-          new File([body], 'shared-note.txt', {
-            type: 'text/plain',
-            lastModified: Date.now(),
-          })
-        );
+        files.push(new File([body], 'shared-note.txt', { type: 'text/plain' }));
       }
     }
 
     if (files.length) {
       queueFiles(files);
-      showToast(`Loaded ${files.length} file${files.length > 1 ? 's' : ''} from OS Share Sheet`, 'success');
+      showToast(`Loaded ${files.length} shared file${files.length > 1 ? 's' : ''}`, 'success');
     }
 
-    // Clean URL without reloading
-    const cleanUrl = window.location.pathname;
-    window.history.replaceState({}, document.title, cleanUrl);
+    window.history.replaceState({}, document.title, window.location.pathname);
   } catch (err) {
-    console.warn('[RadarShare] Could not read shared payload:', err);
+    console.warn('[RadarShare] Share read failed:', err);
   }
 }
 
 // ---------------------------------------------------------------------------
-// PWA Install Banner & Service Worker
+// PWA Install & Service Worker
 // ---------------------------------------------------------------------------
 
 function registerServiceWorker() {
@@ -710,7 +806,7 @@ function wireInstallBanner() {
     el.installBanner.hidden = false;
   });
 
-  el.installBtn.addEventListener('click', async () => {
+  el.installBtn?.addEventListener('click', async () => {
     if (!state.deferredInstallPrompt) return;
     state.deferredInstallPrompt.prompt();
     await state.deferredInstallPrompt.userChoice;
@@ -718,56 +814,58 @@ function wireInstallBanner() {
     el.installBanner.hidden = true;
   });
 
-  el.installDismissBtn.addEventListener('click', () => {
+  el.installDismissBtn?.addEventListener('click', () => {
     el.installBanner.hidden = true;
   });
 
   window.addEventListener('appinstalled', () => {
     state.deferredInstallPrompt = null;
     el.installBanner.hidden = true;
-    showToast('RadarShare installed!', 'success');
   });
 }
 
 // ---------------------------------------------------------------------------
-// Event Wiring & Startup
+// Events & Boot
 // ---------------------------------------------------------------------------
 
+async function switchRoom(nextRoom) {
+  const code = (nextRoom || 'NEARBY').trim().toUpperCase();
+  state.currentRoom = code;
+  if (el.roomCodeInput) el.roomCodeInput.value = code;
+  if (el.emptyRoomLabel) el.emptyRoomLabel.textContent = code;
+  if (el.pairLinkInput) el.pairLinkInput.value = getRoomShareUrl();
+  await mesh.setRoomCode(code);
+  if (el.pairModal && !el.pairModal.hidden) {
+    await renderPairQr(getRoomShareUrl());
+  }
+}
+
 function wireEvents() {
-  // Tabs
   el.tabRadar.addEventListener('click', () => switchTab('radar'));
   el.tabOptical.addEventListener('click', () => switchTab('optical'));
 
-  // Device Name & Room Code
   el.deviceNameInput.addEventListener('change', () => {
     const name = el.deviceNameInput.value.trim() || detectDeviceName();
     el.deviceNameInput.value = name;
     localStorage.setItem(STORAGE_KEYS.DEVICE_NAME, name);
     mesh.setDeviceName(name);
-    showToast(`Device renamed to "${name}"`, 'info');
+    showToast(`Renamed to "${name}"`, 'info');
   });
 
-  const handleJoinRoom = async () => {
-    const code = (el.roomCodeInput.value.trim() || 'RADAR-101').toUpperCase();
-    el.roomCodeInput.value = code;
-    if (el.emptyRoomLabel) el.emptyRoomLabel.textContent = code;
-    localStorage.setItem(STORAGE_KEYS.ROOM_CODE, code);
-    await mesh.setRoomCode(code);
-    showToast(`Joined room ${code}`, 'info');
-  };
-
-  el.joinRoomBtn.addEventListener('click', handleJoinRoom);
-  el.roomCodeInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') handleJoinRoom();
+  el.joinRoomBtn?.addEventListener('click', async () => {
+    await switchRoom(el.roomCodeInput?.value);
+    showToast(`Switched to room ${state.currentRoom}`, 'info');
   });
 
-  el.copyRoomLinkBtn?.addEventListener('click', () => {
-    const code = (el.roomCodeInput.value.trim() || 'RADAR-101').toUpperCase();
-    const shareUrl = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(code)}`;
-    copyText(shareUrl, 'Room link');
+  el.roomCodeInput?.addEventListener('keydown', async (e) => {
+    if (e.key === 'Enter') {
+      await switchRoom(el.roomCodeInput?.value);
+      showToast(`Switched to room ${state.currentRoom}`, 'info');
+    }
   });
 
-  // Drop Zone & File Picker
+  el.copyRoomLinkBtn?.addEventListener('click', () => copyText(getRoomShareUrl(), 'Room link'));
+
   el.dropZone.addEventListener('click', () => el.fileInput.click());
   el.dropZone.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -787,9 +885,7 @@ function wireEvents() {
   el.dropZone.addEventListener('drop', (e) => {
     e.preventDefault();
     el.dropZone.classList.remove('drag-over');
-    if (e.dataTransfer?.files?.length) {
-      queueFiles(e.dataTransfer.files);
-    }
+    if (e.dataTransfer?.files?.length) queueFiles(e.dataTransfer.files);
   });
 
   el.clearFileBtn.addEventListener('click', clearQueuedFiles);
@@ -800,26 +896,37 @@ function wireEvents() {
     renderReceivedFiles();
   });
 
-  el.selectAllPeersBtn.addEventListener('click', () => {
+  el.selectAllPeersBtn?.addEventListener('click', () => {
     const peers = mesh.getPeers();
     const allSelected = peers.every((p) => state.selectedPeerIds.has(p.peerId));
-    if (allSelected) {
-      state.selectedPeerIds.clear();
-    } else {
-      peers.forEach((p) => state.selectedPeerIds.add(p.peerId));
-    }
+    if (allSelected) state.selectedPeerIds.clear();
+    else peers.forEach((p) => state.selectedPeerIds.add(p.peerId));
     renderPeers(peers);
   });
 
-  wireSdpModal();
+  wireModals();
   wireInstallBanner();
+
+  window.addEventListener('beforeunload', () => {
+    mesh.destroy();
+  });
 }
 
 async function boot() {
   registerServiceWorker();
   wireEvents();
-  opticalBeam.init();
+  opticalBeam.init?.();
   await consumeSharedFilesIfPresent();
+
+  // If no explicit ?room= was passed, auto-match devices on the same network/hotspot IP!
+  if (!urlRoom) {
+    const autoRoom = await detectAutoRoomCode();
+    state.currentRoom = autoRoom;
+    if (el.roomCodeInput) el.roomCodeInput.value = autoRoom;
+    if (el.emptyRoomLabel) el.emptyRoomLabel.textContent = autoRoom;
+    mesh.roomCode = autoRoom;
+  }
+
   await mesh.start();
 }
 

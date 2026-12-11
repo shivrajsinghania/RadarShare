@@ -1,21 +1,21 @@
 /**
- * RadarShare — Lightweight Native WebRTC Mesh & Auto-Discovery Engine
- * Pure ES6+, zero external dependencies (no PeerJS required).
- * Uses BroadcastChannel (same-device) + redundant WSS MQTT brokers (LAN/Hotspot/WAN)
- * for instant room discovery and SDP/ICE signaling over native RTCPeerConnection.
+ * RadarShare — Fast Native WebRTC Mesh & Zero-Config Discovery
+ * Pure ES6+, zero external runtime dependencies.
+ * Discovery & Signaling:
+ *  - BroadcastChannel (0ms same-device tabs)
+ *  - WSS MQTT (broker.emqx.io:8084/mqtt) + HTTPS SSE/POST (ntfy.sh) in parallel
+ *  - Auto network-IP room matching via api.ipify.org so Phone + Hotspot PC find each other automatically
  */
 
 const CHUNK_SIZE = 65536; // 64 KB
 const HIGH_WATER_MARK = 262144; // 256 KB
 const HEADER_BYTES = 40; // 36-byte ASCII transferId + 4-byte uint32 chunkIndex
-const MQTT_BROKERS = [
-  'wss://broker.hivemq.com:8884/mqtt',
-  'wss://broker.emqx.io:8084/mqtt',
-  'wss://test.mosquitto.org:8081/mqtt',
-];
+const MQTT_BROKER = 'wss://broker.emqx.io:8084/mqtt';
+const NTFY_BASE = 'https://ntfy.sh';
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
 export function detectDeviceName() {
@@ -31,6 +31,36 @@ export function detectDeviceName() {
   if (/CrOS/i.test(ua)) return 'Chromebook';
   if (/Linux/i.test(platform) || /Linux/i.test(ua)) return 'Linux PC';
   return 'Web Device';
+}
+
+/**
+ * Automatically derive a shared room code from the shared public IPv4 address
+ * (so a Phone and a PC tethered to its hotspot match automatically without typing).
+ */
+export async function detectAutoRoomCode() {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1800);
+    const res = await fetch('https://api.ipify.org?format=json', {
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    clearTimeout(timer);
+    if (!res.ok) return 'NEARBY';
+    const data = await res.json();
+    const ip = String(data?.ip || '').trim();
+    if (!ip) return 'NEARBY';
+
+    // FNV-1a 32-bit hash -> compact 6-char uppercase code
+    let h = 0x811c9dc5;
+    for (let i = 0; i < ip.length; i++) {
+      h ^= ip.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return `NET-${(h >>> 0).toString(36).toUpperCase().padStart(6, '0').slice(0, 6)}`;
+  } catch {
+    return 'NEARBY';
+  }
 }
 
 function generateUUID() {
@@ -51,11 +81,11 @@ function generateUUID() {
 
 function sanitizeRoomSlug(roomCode) {
   return (
-    String(roomCode || 'RADAR-101')
+    String(roomCode || 'NEARBY')
       .trim()
       .toUpperCase()
       .replace(/[^A-Z0-9_-]/g, '-')
-      .slice(0, 24) || 'RADAR-101'
+      .slice(0, 24) || 'NEARBY'
   );
 }
 
@@ -94,7 +124,7 @@ function decodeCompactJson(str) {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal MQTT 3.1.1 over WebSocket Client (Zero Dependencies)
+// Minimal MQTT 3.1.1 over WebSocket Client
 // ---------------------------------------------------------------------------
 
 class MiniMqttClient {
@@ -126,7 +156,7 @@ class MiniMqttClient {
       const timeout = setTimeout(() => {
         this.close();
         done(false);
-      }, 3500);
+      }, 4500);
 
       try {
         this.ws = new WebSocket(this.url, 'mqtt');
@@ -136,10 +166,7 @@ class MiniMqttClient {
         return;
       }
 
-      this.ws.onopen = () => {
-        this._sendConnect();
-      };
-
+      this.ws.onopen = () => this._sendConnect();
       this.ws.onmessage = (ev) => {
         const chunk = new Uint8Array(ev.data);
         const next = new Uint8Array(this.rxBuffer.length + chunk.length);
@@ -148,11 +175,7 @@ class MiniMqttClient {
         this.rxBuffer = next;
         this._parsePackets(done);
       };
-
-      this.ws.onerror = () => {
-        done(false);
-      };
-
+      this.ws.onerror = () => done(false);
       this.ws.onclose = () => {
         this.connected = false;
         clearInterval(this.pingTimer);
@@ -174,7 +197,7 @@ class MiniMqttClient {
     body[2] = (topicBytes.length >> 8) & 0xff;
     body[3] = topicBytes.length & 0xff;
     body.set(topicBytes, 4);
-    body[4 + topicBytes.length] = 0; // QoS 0
+    body[4 + topicBytes.length] = 0;
     this._sendCombined(pkt, body);
   }
 
@@ -197,9 +220,7 @@ class MiniMqttClient {
     this.connected = false;
     clearInterval(this.pingTimer);
     if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {}
+      try { this.ws.close(); } catch {}
       this.ws = null;
     }
   }
@@ -207,10 +228,8 @@ class MiniMqttClient {
   _sendConnect() {
     const idBytes = new TextEncoder().encode(this.clientId);
     const varHeader = new Uint8Array([
-      0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, // MQTT
-      0x04, // Protocol level 4 (3.1.1)
-      0x02, // Clean session
-      0x00, 0x3c, // Keepalive 60s
+      0x00, 0x04, 0x4d, 0x51, 0x54, 0x54,
+      0x04, 0x02, 0x00, 0x3c,
     ]);
     const remLen = varHeader.length + 2 + idBytes.length;
     const fixed = this._buildHeader(0x10, remLen);
@@ -304,7 +323,7 @@ export class WebRTCMesh {
     onPeerRouteInfo,
   } = {}) {
     this.deviceName = deviceName || detectDeviceName();
-    this.roomCode = sanitizeRoomSlug(roomCode || 'RADAR-101');
+    this.roomCode = sanitizeRoomSlug(roomCode || 'NEARBY');
     this.peerId = `rs-${Math.random().toString(36).slice(2, 10)}`;
 
     this.onPeersChanged = onPeersChanged || (() => {});
@@ -313,26 +332,29 @@ export class WebRTCMesh {
     this.onStatusChange = onStatusChange || (() => {});
     this.onPeerRouteInfo = onPeerRouteInfo || (() => {});
 
-    this.peers = new Map(); // remoteId -> peerEntry
-    this.pendingConnections = new Map(); // remoteId -> { pc, dc, polite, makingOffer }
+    this.discoveredPeers = new Map(); // remoteId -> { peerId, deviceName, lastSeen }
+    this.peers = new Map(); // remoteId -> open peerEntry
+    this.pendingConnections = new Map(); // remoteId -> { pc, dc, polite, makingOffer, iceQueue }
     this.incomingTransfers = new Map();
     this.pendingDirectOffers = [];
+    this.seenMsgIds = new Set();
 
     this.bc = null;
     this.mqtt = null;
+    this.ntfySource = null;
+    this.lastNtfyPresenceAt = 0;
     this.presenceTimer = null;
+    this.pruneTimer = null;
     this.started = false;
+    this.roomEpoch = 0;
   }
 
   async start() {
     if (this.started) return this.peerId;
     this.started = true;
+    this._emitStatus('connecting', 'Connecting…');
 
-    this._startBroadcastChannel();
-    this._emitStatus('ready', `Ready • ${this.deviceName}`);
-
-    // Connect MQTT in background without blocking UI
-    this._startMqttDiscovery();
+    this._startRoomTransports();
     return this.peerId;
   }
 
@@ -342,9 +364,10 @@ export class WebRTCMesh {
     this.roomCode = clean;
 
     this._cleanupRoomTransports();
-    this._startBroadcastChannel();
-    this._startMqttDiscovery();
-    this._emitStatus('ready', `Room ${this.roomCode}`);
+    if (this.started) {
+      this._emitStatus('connecting', 'Switching…');
+      this._startRoomTransports();
+    }
   }
 
   setDeviceName(name) {
@@ -362,40 +385,97 @@ export class WebRTCMesh {
   }
 
   getPeers() {
-    return Array.from(this.peers.values()).map((p) => ({
-      peerId: p.peerId,
-      deviceName: p.deviceName,
-      transport: p.transport,
-      routeType: p.routeType || 'unknown',
-      open: p.isOpen(),
-    }));
+    const result = [];
+    for (const [id, openPeer] of this.peers.entries()) {
+      result.push({
+        peerId: id,
+        deviceName: openPeer.deviceName,
+        transport: openPeer.transport,
+        routeType: openPeer.routeType || 'unknown',
+        open: openPeer.isOpen(),
+        status: openPeer.isOpen() ? 'ready' : 'connecting',
+      });
+    }
+    for (const [id, disc] of this.discoveredPeers.entries()) {
+      if (!this.peers.has(id)) {
+        result.push({
+          peerId: id,
+          deviceName: disc.deviceName,
+          transport: 'webrtc',
+          routeType: 'unknown',
+          open: false,
+          status: 'connecting',
+        });
+      }
+    }
+    return result;
+  }
+
+  retryPeerConnection(remoteId) {
+    const disc = this.discoveredPeers.get(remoteId);
+    const existing = this.pendingConnections.get(remoteId);
+    if (existing) {
+      try { existing.pc.close(); } catch {}
+      this.pendingConnections.delete(remoteId);
+    }
+    if (disc && !this.peers.has(remoteId)) {
+      this._initiatePeerConnection(remoteId, disc.deviceName);
+    }
   }
 
   destroy() {
     this.started = false;
+    this._sendSignal({ kind: 'bye' });
     this._cleanupRoomTransports();
   }
 
-  _cleanupRoomTransports() {
+  _startRoomTransports() {
+    const epoch = ++this.roomEpoch;
+    this._startBroadcastChannel();
+    this._startMqttDiscovery(epoch);
+    this._startNtfyDiscovery(epoch);
+
     clearInterval(this.presenceTimer);
+    this.presenceTimer = setInterval(() => {
+      this._announcePresence(false);
+    }, 4500);
+
+    clearInterval(this.pruneTimer);
+    this.pruneTimer = setInterval(() => {
+      const now = Date.now();
+      let changed = false;
+      for (const [id, disc] of this.discoveredPeers.entries()) {
+        if (!this.peers.has(id) && now - disc.lastSeen > 18000) {
+          this.discoveredPeers.delete(id);
+          changed = true;
+        }
+      }
+      if (changed) this._emitPeersChanged();
+    }, 5000);
+  }
+
+  _cleanupRoomTransports() {
+    this.roomEpoch++;
+    clearInterval(this.presenceTimer);
+    clearInterval(this.pruneTimer);
     this.presenceTimer = null;
+    this.pruneTimer = null;
 
     if (this.bc) {
-      try {
-        this.bc.close();
-      } catch {}
+      try { this.bc.close(); } catch {}
       this.bc = null;
     }
-
     if (this.mqtt) {
       this.mqtt.close();
       this.mqtt = null;
     }
+    if (this.ntfySource) {
+      try { this.ntfySource.close(); } catch {}
+      this.ntfySource = null;
+    }
 
     for (const entry of this.pendingConnections.values()) {
-      try {
-        entry.pc.close();
-      } catch {}
+      try { entry.pc.close(); } catch {}
     }
     this.pendingConnections.clear();
 
@@ -403,27 +483,52 @@ export class WebRTCMesh {
       peer.close();
     }
     this.peers.clear();
+    this.discoveredPeers.clear();
     this.incomingTransfers.clear();
     this._emitPeersChanged();
   }
 
   // -------------------------------------------------------------------------
-  // Discovery & Signaling (BroadcastChannel + Multi-Broker WSS MQTT)
+  // Dual Signaling (BroadcastChannel + EMQX WSS MQTT + ntfy.sh SSE/POST)
   // -------------------------------------------------------------------------
 
-  _signalTopic() {
-    return `radarshare/v2/${this.roomCode}/signal`;
+  _mqttTopic() {
+    return `radarshare/v3/${this.roomCode}/signal`;
+  }
+
+  _ntfyTopic() {
+    return `rs_v3_${this.roomCode.replace(/[^A-Z0-9_-]/gi, '_')}`;
   }
 
   _sendSignal(payload) {
-    const msg = { ...payload, from: this.peerId, deviceName: this.deviceName };
+    const msg = {
+      ...payload,
+      ts: payload.ts || Date.now(),
+      mid: `${this.peerId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      from: this.peerId,
+      deviceName: this.deviceName,
+    };
+    const json = JSON.stringify(msg);
+
     if (this.bc) {
-      try {
-        this.bc.postMessage(msg);
-      } catch {}
+      try { this.bc.postMessage(msg); } catch {}
     }
     if (this.mqtt && this.mqtt.connected) {
-      this.mqtt.publish(this._signalTopic(), JSON.stringify(msg));
+      this.mqtt.publish(this._mqttTopic(), json);
+    }
+    if (this.ntfySource && this.ntfySource.readyState === EventSource.OPEN) {
+      // Only use ntfy HTTP POST when MQTT is not connected (avoid ntfy 60-req/5min rate limit)
+      if (!this.mqtt?.connected) {
+        if (payload.kind === 'presence' && !payload.needReply && !payload.to) {
+          const now = Date.now();
+          if (now - this.lastNtfyPresenceAt < 15000) return;
+          this.lastNtfyPresenceAt = now;
+        }
+        fetch(`${NTFY_BASE}/${this._ntfyTopic()}`, {
+          method: 'POST',
+          body: json,
+        }).catch(() => {});
+      }
     }
   }
 
@@ -434,7 +539,7 @@ export class WebRTCMesh {
   _startBroadcastChannel() {
     if (typeof BroadcastChannel === 'undefined') return;
     try {
-      this.bc = new BroadcastChannel(`radarshare-v2-${this.roomCode}`);
+      this.bc = new BroadcastChannel(`radarshare-v3-${this.roomCode}`);
       this.bc.onmessage = (ev) => {
         if (ev.data) this._handleSignalMessage(ev.data);
       };
@@ -442,69 +547,140 @@ export class WebRTCMesh {
     } catch {}
   }
 
-  async _startMqttDiscovery() {
-    for (const brokerUrl of MQTT_BROKERS) {
-      if (!this.started) return;
-      const client = new MiniMqttClient(
-        brokerUrl,
-        `rs_${this.peerId}_${Math.random().toString(36).slice(2, 6)}`,
-        () => {
-          if (this.mqtt !== client) return;
-          client.subscribe(this._signalTopic());
-          this._announcePresence(true);
-          this._emitStatus('ready', `Online • ${this.deviceName}`);
-        },
-        (_topic, msgStr) => {
-          try {
-            this._handleSignalMessage(JSON.parse(msgStr));
-          } catch {}
-        },
-        () => {
-          if (this.mqtt === client && this.started) {
-            setTimeout(() => {
-              if (this.mqtt === client && this.started) {
-                this.mqtt = null;
-                this._startMqttDiscovery();
-              }
-            }, 3000);
-          }
+  async _startMqttDiscovery(epoch) {
+    if (epoch !== this.roomEpoch || !this.started) return;
+
+    const client = new MiniMqttClient(
+      MQTT_BROKER,
+      `rs_${this.peerId}_${Math.random().toString(36).slice(2, 6)}`,
+      () => {
+        if (epoch !== this.roomEpoch || this.mqtt !== client) return;
+        client.subscribe(this._mqttTopic());
+        this._announcePresence(true);
+        this._emitStatus('ready', 'Online');
+      },
+      (_topic, msgStr) => {
+        if (epoch !== this.roomEpoch) return;
+        try {
+          this._handleSignalMessage(JSON.parse(msgStr));
+        } catch {}
+      },
+      () => {
+        if (epoch === this.roomEpoch && this.mqtt === client && this.started) {
+          setTimeout(() => {
+            if (epoch === this.roomEpoch && this.started) {
+              this._startMqttDiscovery(epoch);
+            }
+          }, 3000);
         }
-      );
-
-      this.mqtt = client;
-      const ok = await client.connect();
-      if (ok) {
-        clearInterval(this.presenceTimer);
-        this.presenceTimer = setInterval(() => {
-          this._announcePresence(false);
-        }, 4500);
-        return;
       }
-      client.close();
-      if (this.mqtt === client) this.mqtt = null;
-    }
+    );
 
-    // If all public MQTT brokers are unreachable (pure offline hotspot)
-    if (this.started && !this.mqtt) {
-      this._emitStatus('offline-ready', 'Local Only • Use Direct Pair');
+    this.mqtt = client;
+    const ok = await client.connect();
+    if (!ok && epoch === this.roomEpoch && this.mqtt === client) {
+      client.close();
+      this.mqtt = null;
     }
+  }
+
+  _startNtfyDiscovery(epoch) {
+    if (typeof EventSource === 'undefined' || epoch !== this.roomEpoch) return;
+    try {
+      const es = new EventSource(`${NTFY_BASE}/${this._ntfyTopic()}/sse`);
+      this.ntfySource = es;
+
+      es.onopen = () => {
+        if (epoch !== this.roomEpoch) {
+          es.close();
+          return;
+        }
+        this._emitStatus('ready', 'Online');
+        this._announcePresence(true);
+      };
+
+      es.onmessage = (ev) => {
+        if (epoch !== this.roomEpoch) return;
+        try {
+          const wrapper = JSON.parse(ev.data);
+          if (wrapper?.event === 'message' && wrapper.message) {
+            const payload = JSON.parse(wrapper.message);
+            this._handleSignalMessage(payload);
+          }
+        } catch {}
+      };
+
+      es.onerror = () => {
+        if (epoch === this.roomEpoch && !this.mqtt?.connected) {
+          this._emitStatus('offline-ready', 'Offline • Pair Manually');
+        }
+      };
+    } catch {}
   }
 
   async _handleSignalMessage(msg) {
     if (!msg || !msg.from || msg.from === this.peerId) return;
     if (msg.to && msg.to !== this.peerId) return;
+    if (msg.ts && Date.now() - msg.ts > 15000) return;
+
+    if (msg.mid) {
+      if (this.seenMsgIds.has(msg.mid)) return;
+      this.seenMsgIds.add(msg.mid);
+      if (this.seenMsgIds.size > 500) {
+        const first = this.seenMsgIds.values().next().value;
+        this.seenMsgIds.delete(first);
+      }
+    }
 
     const remoteId = msg.from;
     const remoteName = msg.deviceName || 'Nearby Device';
+
+    if (msg.kind === 'bye') {
+      this.discoveredPeers.delete(remoteId);
+      const pending = this.pendingConnections.get(remoteId);
+      if (pending) {
+        try { pending.pc.close(); } catch {}
+        this.pendingConnections.delete(remoteId);
+      }
+      const openPeer = this.peers.get(remoteId);
+      if (openPeer) {
+        openPeer.close();
+        this.peers.delete(remoteId);
+      }
+      this._emitPeersChanged();
+      return;
+    }
+
+    const existingDisc = this.discoveredPeers.get(remoteId);
+    const isNewDisc = !existingDisc;
+    this.discoveredPeers.set(remoteId, {
+      peerId: remoteId,
+      deviceName: remoteName,
+      lastSeen: Date.now(),
+    });
+    if (isNewDisc || existingDisc.deviceName !== remoteName) {
+      this._emitPeersChanged();
+    }
 
     if (msg.kind === 'presence') {
       if (msg.needReply) {
         this._sendSignal({ kind: 'presence', to: remoteId, needReply: false });
       }
-      // Deterministic initiator: smaller peerId initiates WebRTC connection
       if (!this.peers.has(remoteId) && !this.pendingConnections.has(remoteId)) {
         if (this.peerId < remoteId) {
           this._initiatePeerConnection(remoteId, remoteName);
+        } else {
+          // If the smaller peerId hasn't sent an offer within 3.5s, fall back and initiate
+          setTimeout(() => {
+            if (
+              this.started &&
+              this.discoveredPeers.has(remoteId) &&
+              !this.peers.has(remoteId) &&
+              !this.pendingConnections.has(remoteId)
+            ) {
+              this._initiatePeerConnection(remoteId, remoteName);
+            }
+          }, 3500);
         }
       }
       return;
@@ -515,16 +691,20 @@ export class WebRTCMesh {
     } else if (msg.kind === 'ice' && msg.candidate) {
       const pending = this.pendingConnections.get(remoteId);
       if (pending?.pc) {
-        try {
-          await pending.pc.addIceCandidate(msg.candidate);
-        } catch {}
+        if (pending.pc.remoteDescription && pending.pc.remoteDescription.type) {
+          try {
+            await pending.pc.addIceCandidate(msg.candidate);
+          } catch {}
+        } else {
+          pending.iceQueue.push(msg.candidate);
+        }
       }
     }
   }
 
   _createPeerConnection(remoteId, remoteName, polite) {
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-    const state = { pc, dc: null, polite, makingOffer: false };
+    const state = { pc, dc: null, polite, makingOffer: false, iceQueue: [] };
     this.pendingConnections.set(remoteId, state);
 
     pc.onicecandidate = (ev) => {
@@ -563,9 +743,7 @@ export class WebRTCMesh {
       this._sendSignal({ kind: 'sdp', to: remoteId, description: pc.localDescription.toJSON() });
     } catch {
       this.pendingConnections.delete(remoteId);
-      try {
-        pc.close();
-      } catch {}
+      try { pc.close(); } catch {}
     } finally {
       state.makingOffer = false;
     }
@@ -585,6 +763,15 @@ export class WebRTCMesh {
       if (offerCollision && !state.polite) return;
 
       await pc.setRemoteDescription(description);
+
+      // Flush any ICE candidates that arrived before remoteDescription was ready
+      while (state.iceQueue.length > 0) {
+        const cand = state.iceQueue.shift();
+        try {
+          await pc.addIceCandidate(cand);
+        } catch {}
+      }
+
       if (description.type === 'offer') {
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
@@ -613,7 +800,7 @@ export class WebRTCMesh {
     dc.onopen = () => {
       const peerEntry = {
         peerId: remoteId,
-        deviceName: remoteName || 'Nearby Device',
+        deviceName: this.discoveredPeers.get(remoteId)?.deviceName || remoteName || 'Nearby Device',
         transport,
         routeType: 'unknown',
         pc,
@@ -654,7 +841,7 @@ export class WebRTCMesh {
       .filter((p) => p && p.isOpen());
 
     if (!targets.length) {
-      throw new Error('No connected target devices selected.');
+      throw new Error('Selected device is still connecting or offline.');
     }
 
     const transferId = generateUUID();
@@ -719,14 +906,12 @@ export class WebRTCMesh {
   }
 
   // -------------------------------------------------------------------------
-  // Incoming Data & 64 KB Chunk Reassembly
+  // Incoming Data & Reassembly
   // -------------------------------------------------------------------------
 
   async _handleIncomingData(peerId, data) {
     if (typeof data === 'string') {
-      try {
-        this._handleControlMessage(peerId, JSON.parse(data));
-      } catch {}
+      try { this._handleControlMessage(peerId, JSON.parse(data)); } catch {}
       return;
     }
     if (data instanceof Blob) {
@@ -839,9 +1024,7 @@ export class WebRTCMesh {
       return Promise.resolve();
     }
     return new Promise((resolve) => {
-      try {
-        dc.bufferedAmountLowThreshold = HIGH_WATER_MARK;
-      } catch {}
+      try { dc.bufferedAmountLowThreshold = HIGH_WATER_MARK; } catch {}
       let done = false;
       const finish = () => {
         if (done) return;

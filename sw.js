@@ -1,4 +1,4 @@
-const CACHE_NAME = 'radarshare-shell-v3';
+const CACHE_NAME = 'radarshare-shell-v4';
 
 const APP_SHELL_URLS = [
   './',
@@ -140,26 +140,49 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  const isSameOrigin = url.origin === self.location.origin;
+  const isPinnedCdn = CDN_URLS.includes(req.url);
+
+  // Never intercept API/signaling/SSE requests (e.g. api.ipify.org, ntfy.sh)
+  if (!isSameOrigin && !isPinnedCdn) {
+    return;
+  }
+
+  if (isPinnedCdn) {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        const cached = await cache.match(req);
+        if (cached) return cached;
+        const res = await fetch(req);
+        if (res && res.ok) cache.put(req, res.clone());
+        return res;
+      })()
+    );
+    return;
+  }
+
+  // Same-origin app shell: network-first with fast 1.5s timeout fallback to cache
   event.respondWith(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      const cached = await cache.match(req, { ignoreSearch: url.origin === self.location.origin });
-      if (cached) {
-        return cached;
-      }
-
       try {
-        const networkResponse = await fetch(req);
-        if (networkResponse && networkResponse.ok && (url.origin === self.location.origin || CDN_URLS.includes(req.url))) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1500);
+        const networkResponse = await fetch(req, { signal: controller.signal });
+        clearTimeout(timer);
+        if (networkResponse && networkResponse.ok) {
           cache.put(req, networkResponse.clone());
         }
         return networkResponse;
-      } catch (err) {
+      } catch (_) {
+        const cached = await cache.match(req, { ignoreSearch: true });
+        if (cached) return cached;
         if (req.mode === 'navigate') {
           const fallback = await cache.match('./index.html');
           if (fallback) return fallback;
         }
-        throw err;
+        throw new Error('Offline and not cached');
       }
     })()
   );

@@ -138,6 +138,12 @@ export class OpticalBeam {
         this._syncSliderLabels();
         this._updateSenderButtons();
         this._updateCameraButtons();
+        this._initialized = true;
+    }
+
+    init() {
+        // Already initialized in constructor; kept for explicit lifecycle calls
+        return this;
     }
 
     _initBarcodeDetector() {
@@ -314,14 +320,20 @@ export class OpticalBeam {
         }
     }
 
-    _renderQrToCanvas(text) {
+    async _renderQrToCanvas(text) {
         const canvas = this.el.canvas;
         if (!canvas) return;
 
         if (typeof window.qrcode !== 'function') {
-            this.onToast('QR generator library (qrcode-generator) is not loaded.', 'error');
-            return;
+            try {
+                await loadScriptOnce(QRCODE_CDN);
+            } catch {
+                this.onToast('QR encoder could not be loaded offline.', 'error');
+                return;
+            }
         }
+
+        if (typeof window.qrcode !== 'function') return;
 
         try {
             const qr = window.qrcode(0, 'L');
