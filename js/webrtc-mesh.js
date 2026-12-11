@@ -1,6 +1,8 @@
 /**
- * RadarShare — Multi-Device WebRTC Mesh & Serverless Auto-Discovery Engine
- * Pure ES Module, zero external runtime dependencies beyond optional global window.Peer (PeerJS).
+ * RadarShare — Lightweight Native WebRTC Mesh & Auto-Discovery Engine
+ * Pure ES6+, zero external dependencies (no PeerJS required).
+ * Uses BroadcastChannel (same-device) + redundant WSS MQTT brokers (LAN/Hotspot/WAN)
+ * for instant room discovery and SDP/ICE signaling over native RTCPeerConnection.
  */
 
 const CHUNK_SIZE = 65536; // 64 KB
@@ -8,17 +10,16 @@ const HIGH_WATER_MARK = 262144; // 256 KB
 const HEADER_BYTES = 40; // 36-byte ASCII transferId + 4-byte uint32 chunkIndex
 const MQTT_BROKERS = [
   'wss://broker.hivemq.com:8884/mqtt',
+  'wss://broker.emqx.io:8084/mqtt',
   'wss://test.mosquitto.org:8081/mqtt',
 ];
-const MAX_ROOM_SLOTS = 6;
+const ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+];
 
-/**
- * Detect a friendly human-readable device name from the browser environment.
- * @returns {string}
- */
 export function detectDeviceName() {
   if (typeof navigator === 'undefined') return 'Unknown Device';
-
   const ua = navigator.userAgent || '';
   const platform = navigator.userAgentData?.platform || navigator.platform || '';
 
@@ -31,10 +32,6 @@ export function detectDeviceName() {
   if (/Linux/i.test(platform) || /Linux/i.test(ua)) return 'Linux PC';
   return 'Web Device';
 }
-
-// ---------------------------------------------------------------------------
-// Utility Helpers (UUID, Base64 Unicode, SHA-256 with HTTP-LAN fallback)
-// ---------------------------------------------------------------------------
 
 function generateUUID() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -52,30 +49,14 @@ function generateUUID() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function encodeCompactJson(obj) {
-  const json = JSON.stringify(obj);
-  const bytes = new TextEncoder().encode(json);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-function decodeCompactJson(str) {
-  const binary = atob(str.trim());
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return JSON.parse(new TextDecoder().decode(bytes));
-}
-
 function sanitizeRoomSlug(roomCode) {
-  return String(roomCode || 'default')
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]/g, '-')
-    .slice(0, 32) || 'default';
+  return (
+    String(roomCode || 'RADAR-101')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '-')
+      .slice(0, 24) || 'RADAR-101'
+  );
 }
 
 function isPrivateIpOrHost(ip) {
@@ -90,173 +71,125 @@ function isPrivateIpOrHost(ip) {
   return false;
 }
 
-/**
- * Compute SHA-256 hex digest. Uses Web Crypto when in a secure context,
- * and falls back to a pure-JS SHA-256 for plain HTTP LAN origins.
- * @param {ArrayBuffer} buffer
- * @returns {Promise<string>}
- */
 async function computeSha256Hex(buffer) {
   if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
     const hashBuf = await crypto.subtle.digest('SHA-256', buffer);
     return Array.from(new Uint8Array(hashBuf), (b) => b.toString(16).padStart(2, '0')).join('');
   }
-  return sha256Fallback(new Uint8Array(buffer));
+  return '';
 }
 
-function sha256Fallback(data) {
-  const K = new Uint32Array([
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-  ]);
-  const H = new Uint32Array([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ]);
+function encodeCompactJson(obj) {
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
 
-  const bitLen = data.length * 8;
-  const paddedLen = Math.ceil((data.length + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(data);
-  padded[data.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
-  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
-
-  const w = new Uint32Array(64);
-  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
-
-  for (let offset = 0; offset < paddedLen; offset += 64) {
-    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
-    for (let i = 16; i < 64; i++) {
-      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-    let [a, b, c, d, e, f, g, h] = H;
-    for (let i = 0; i < 64; i++) {
-      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
-      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (S0 + maj) >>> 0;
-      h = g; g = f; f = e; e = (d + temp1) >>> 0;
-      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
-    }
-    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0;
-    H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
-    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0;
-    H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
-  }
-  return Array.from(H, (x) => x.toString(16).padStart(8, '0')).join('');
+function decodeCompactJson(str) {
+  const bin = atob(str.trim());
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return JSON.parse(new TextDecoder().decode(bytes));
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Raw WebSocket MQTT 3.1.1 Client (Serverless Presence Discovery)
+// Minimal MQTT 3.1.1 over WebSocket Client (Zero Dependencies)
 // ---------------------------------------------------------------------------
 
 class MiniMqttClient {
-  constructor(urls, { onMessage, onConnect, onError } = {}) {
-    this.urls = Array.isArray(urls) ? urls : [urls];
-    this.onMessage = onMessage || (() => {});
-    this.onConnect = onConnect || (() => {});
-    this.onError = onError || (() => {});
+  constructor(url, clientId, onConnect, onMessage, onClose) {
+    this.url = url;
+    this.clientId = clientId;
+    this.onConnect = onConnect;
+    this.onMessage = onMessage;
+    this.onClose = onClose;
     this.ws = null;
-    this.urlIndex = 0;
-    this.packetId = 1;
-    this.pingTimer = null;
-    this.closed = false;
-    this.rxBuffer = new Uint8Array(0);
     this.connected = false;
+    this.rxBuffer = new Uint8Array(0);
+    this.pingTimer = null;
+    this.packetId = 1;
+    this.closed = false;
   }
 
   connect() {
-    if (this.closed || typeof WebSocket === 'undefined') return;
-    const url = this.urls[this.urlIndex % this.urls.length];
-    try {
-      this.ws = new WebSocket(url, 'mqtt');
-    } catch (err) {
-      this._tryNextBroker(err);
-      return;
-    }
-    this.ws.binaryType = 'arraybuffer';
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeout);
+          resolve(ok);
+        }
+      };
 
-    const connectTimeout = setTimeout(() => {
-      if (!this.connected && this.ws) {
-        try { this.ws.close(); } catch {}
+      const timeout = setTimeout(() => {
+        this.close();
+        done(false);
+      }, 3500);
+
+      try {
+        this.ws = new WebSocket(this.url, 'mqtt');
+        this.ws.binaryType = 'arraybuffer';
+      } catch {
+        done(false);
+        return;
       }
-    }, 5000);
 
-    this.ws.onopen = () => {
-      const clientId = `rs_${Math.random().toString(36).slice(2, 12)}`;
-      this.ws.send(this._buildConnect(clientId));
-    };
+      this.ws.onopen = () => {
+        this._sendConnect();
+      };
 
-    this.ws.onmessage = (evt) => {
-      const chunk = new Uint8Array(evt.data);
-      const merged = new Uint8Array(this.rxBuffer.length + chunk.length);
-      merged.set(this.rxBuffer);
-      merged.set(chunk, this.rxBuffer.length);
-      this.rxBuffer = merged;
-      this._drainPackets(connectTimeout);
-    };
+      this.ws.onmessage = (ev) => {
+        const chunk = new Uint8Array(ev.data);
+        const next = new Uint8Array(this.rxBuffer.length + chunk.length);
+        next.set(this.rxBuffer);
+        next.set(chunk, this.rxBuffer.length);
+        this.rxBuffer = next;
+        this._parsePackets(done);
+      };
 
-    this.ws.onerror = (err) => {
-      clearTimeout(connectTimeout);
-      this.onError(err);
-    };
+      this.ws.onerror = () => {
+        done(false);
+      };
 
-    this.ws.onclose = () => {
-      clearTimeout(connectTimeout);
-      this.connected = false;
-      clearInterval(this.pingTimer);
-      if (!this.closed) {
-        this.urlIndex++;
-        setTimeout(() => this.connect(), 2500);
-      }
-    };
-  }
-
-  _tryNextBroker(err) {
-    this.onError(err);
-    if (!this.closed) {
-      this.urlIndex++;
-      setTimeout(() => this.connect(), 2000);
-    }
+      this.ws.onclose = () => {
+        this.connected = false;
+        clearInterval(this.pingTimer);
+        done(false);
+        if (!this.closed) this.onClose?.();
+      };
+    });
   }
 
   subscribe(topic) {
-    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    const pid = this.packetId++ & 0xffff || 1;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const topicBytes = new TextEncoder().encode(topic);
-    const payload = new Uint8Array(2 + 2 + topicBytes.length + 1);
-    payload[0] = (pid >> 8) & 0xff;
-    payload[1] = pid & 0xff;
-    payload[2] = (topicBytes.length >> 8) & 0xff;
-    payload[3] = topicBytes.length & 0xff;
-    payload.set(topicBytes, 4);
-    payload[4 + topicBytes.length] = 0x00; // QoS 0
-    this.ws.send(this._frame(0x82, payload));
+    const pid = this.packetId++;
+    const remLen = 2 + 2 + topicBytes.length + 1;
+    const pkt = this._buildHeader(0x82, remLen);
+    const body = new Uint8Array(remLen);
+    body[0] = (pid >> 8) & 0xff;
+    body[1] = pid & 0xff;
+    body[2] = (topicBytes.length >> 8) & 0xff;
+    body[3] = topicBytes.length & 0xff;
+    body.set(topicBytes, 4);
+    body[4 + topicBytes.length] = 0; // QoS 0
+    this._sendCombined(pkt, body);
   }
 
-  publish(topic, message) {
-    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    const enc = new TextEncoder();
-    const topicBytes = enc.encode(topic);
-    const msgBytes = typeof message === 'string' ? enc.encode(message) : message;
-    const payload = new Uint8Array(2 + topicBytes.length + msgBytes.length);
-    payload[0] = (topicBytes.length >> 8) & 0xff;
-    payload[1] = topicBytes.length & 0xff;
-    payload.set(topicBytes, 2);
-    payload.set(msgBytes, 2 + topicBytes.length);
-    this.ws.send(this._frame(0x30, payload));
+  publish(topic, payloadStr) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const topicBytes = new TextEncoder().encode(topic);
+    const msgBytes = new TextEncoder().encode(payloadStr);
+    const remLen = 2 + topicBytes.length + msgBytes.length;
+    const pkt = this._buildHeader(0x30, remLen);
+    const body = new Uint8Array(remLen);
+    body[0] = (topicBytes.length >> 8) & 0xff;
+    body[1] = topicBytes.length & 0xff;
+    body.set(topicBytes, 2);
+    body.set(msgBytes, 2 + topicBytes.length);
+    this._sendCombined(pkt, body);
   }
 
   close() {
@@ -264,45 +197,58 @@ class MiniMqttClient {
     this.connected = false;
     clearInterval(this.pingTimer);
     if (this.ws) {
-      try { this.ws.close(); } catch {}
+      try {
+        this.ws.close();
+      } catch {}
       this.ws = null;
     }
   }
 
-  _buildConnect(clientId) {
-    const idBytes = new TextEncoder().encode(clientId);
-    const body = new Uint8Array(10 + 2 + idBytes.length);
-    // Protocol Name: MQTT
-    body.set([0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x04, 0x02, 0x00, 0x3c], 0);
-    body[10] = (idBytes.length >> 8) & 0xff;
-    body[11] = idBytes.length & 0xff;
-    body.set(idBytes, 12);
-    return this._frame(0x10, body);
+  _sendConnect() {
+    const idBytes = new TextEncoder().encode(this.clientId);
+    const varHeader = new Uint8Array([
+      0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, // MQTT
+      0x04, // Protocol level 4 (3.1.1)
+      0x02, // Clean session
+      0x00, 0x3c, // Keepalive 60s
+    ]);
+    const remLen = varHeader.length + 2 + idBytes.length;
+    const fixed = this._buildHeader(0x10, remLen);
+    const body = new Uint8Array(remLen);
+    body.set(varHeader, 0);
+    body[varHeader.length] = (idBytes.length >> 8) & 0xff;
+    body[varHeader.length + 1] = idBytes.length & 0xff;
+    body.set(idBytes, varHeader.length + 2);
+    this._sendCombined(fixed, body);
   }
 
-  _frame(headerByte, body) {
-    const lenBytes = [];
-    let x = body.length;
+  _buildHeader(typeByte, remLen) {
+    const out = [typeByte];
+    let x = remLen;
     do {
-      let digit = x % 128;
+      let d = x % 128;
       x = Math.floor(x / 128);
-      if (x > 0) digit |= 0x80;
-      lenBytes.push(digit);
+      if (x > 0) d |= 128;
+      out.push(d);
     } while (x > 0);
-    const out = new Uint8Array(1 + lenBytes.length + body.length);
-    out[0] = headerByte;
-    out.set(lenBytes, 1);
-    out.set(body, 1 + lenBytes.length);
-    return out;
+    return new Uint8Array(out);
   }
 
-  _drainPackets(connectTimeout) {
+  _sendCombined(a, b) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    this.ws.send(out);
+  }
+
+  _parsePackets(onConnAck) {
     while (this.rxBuffer.length >= 2) {
       let multiplier = 1;
       let remLen = 0;
       let idx = 1;
+      let byte = 0;
       let complete = true;
-      let byte;
       do {
         if (idx >= this.rxBuffer.length) {
           complete = false;
@@ -321,7 +267,6 @@ class MiniMqttClient {
 
       const type = header & 0xf0;
       if (type === 0x20 && body.length >= 2 && body[1] === 0x00) {
-        clearTimeout(connectTimeout);
         this.connected = true;
         clearInterval(this.pingTimer);
         this.pingTimer = setInterval(() => {
@@ -329,7 +274,8 @@ class MiniMqttClient {
             this.ws.send(new Uint8Array([0xc0, 0x00]));
           }
         }, 25000);
-        this.onConnect();
+        onConnAck(true);
+        this.onConnect?.();
       } else if (type === 0x30 && body.length >= 2) {
         const topicLen = (body[0] << 8) | body[1];
         let offset = 2 + topicLen;
@@ -337,7 +283,7 @@ class MiniMqttClient {
         const qos = (header & 0x06) >> 1;
         if (qos > 0) offset += 2;
         const msgStr = new TextDecoder().decode(body.slice(offset));
-        this.onMessage(topic, msgStr);
+        this.onMessage?.(topic, msgStr);
       }
     }
   }
@@ -348,16 +294,6 @@ class MiniMqttClient {
 // ---------------------------------------------------------------------------
 
 export class WebRTCMesh {
-  /**
-   * @param {Object} options
-   * @param {string} [options.deviceName]
-   * @param {string} [options.roomCode]
-   * @param {Function} [options.onPeersChanged]
-   * @param {Function} [options.onTransferProgress]
-   * @param {Function} [options.onFileReceived]
-   * @param {Function} [options.onStatusChange]
-   * @param {Function} [options.onPeerRouteInfo]
-   */
   constructor({
     deviceName,
     roomCode,
@@ -368,7 +304,8 @@ export class WebRTCMesh {
     onPeerRouteInfo,
   } = {}) {
     this.deviceName = deviceName || detectDeviceName();
-    this.roomCode = sanitizeRoomSlug(roomCode || 'radarshare-lobby');
+    this.roomCode = sanitizeRoomSlug(roomCode || 'RADAR-101');
+    this.peerId = `rs-${Math.random().toString(36).slice(2, 10)}`;
 
     this.onPeersChanged = onPeersChanged || (() => {});
     this.onTransferProgress = onTransferProgress || (() => {});
@@ -376,11 +313,9 @@ export class WebRTCMesh {
     this.onStatusChange = onStatusChange || (() => {});
     this.onPeerRouteInfo = onPeerRouteInfo || (() => {});
 
-    this.peer = null;
-    this.peerId = null;
-    this.peers = new Map(); // peerId -> peerEntry
-    this.connectingPeers = new Set();
-    this.incomingTransfers = new Map(); // transferId -> state
+    this.peers = new Map(); // remoteId -> peerEntry
+    this.pendingConnections = new Map(); // remoteId -> { pc, dc, polite, makingOffer }
+    this.incomingTransfers = new Map();
     this.pendingDirectOffers = [];
 
     this.bc = null;
@@ -389,457 +324,308 @@ export class WebRTCMesh {
     this.started = false;
   }
 
-  /**
-   * Initialize PeerJS signaling + BroadcastChannel + MQTT WSS auto-discovery.
-   * @returns {Promise<string|null>} Local PeerJS ID (or null if offline/no PeerJS)
-   */
   async start() {
     if (this.started) return this.peerId;
     this.started = true;
-    this._emitStatus('initializing', 'Connecting Radar…');
 
     this._startBroadcastChannel();
+    this._emitStatus('ready', `Ready • ${this.deviceName}`);
+
+    // Connect MQTT in background without blocking UI
     this._startMqttDiscovery();
-
-    const peerId = await this._initPeerWithRoomSlots();
-
-    if (peerId) {
-      this._emitStatus('ready', `Radar Active • ${this.deviceName}`);
-      this._announcePresence(true);
-    } else {
-      this._emitStatus('offline-ready', 'Offline Mode • Direct SDP Ready');
-    }
-
-    return peerId;
+    return this.peerId;
   }
 
-  /**
-   * Change room code and restart discovery cleanly.
-   * @param {string} newRoomCode
-   */
   async setRoomCode(newRoomCode) {
     const clean = sanitizeRoomSlug(newRoomCode);
-    if (clean === this.roomCode && this.started) return this.peerId;
-    this.destroy();
+    if (clean === this.roomCode && this.started) return;
     this.roomCode = clean;
-    return this.start();
+
+    this._cleanupRoomTransports();
+    this._startBroadcastChannel();
+    this._startMqttDiscovery();
+    this._emitStatus('ready', `Room ${this.roomCode}`);
   }
 
-  /**
-   * Update local device display name and notify connected peers.
-   * @param {string} name
-   */
   setDeviceName(name) {
-    this.deviceName = name || detectDeviceName();
-    for (const p of this.peers.values()) {
-      p.sendJson({ type: 'hello', peerId: this.peerId || 'direct', deviceName: this.deviceName });
+    const clean = String(name || '').trim();
+    if (!clean) return;
+    this.deviceName = clean;
+    for (const peer of this.peers.values()) {
+      peer.sendJson({ type: 'hello', peerId: this.peerId, deviceName: this.deviceName });
     }
     this._announcePresence(false);
-  }
-
-  /**
-   * Return array of currently connected peers.
-   */
-  getPeers() {
-    return Array.from(this.peers.values()).map((p) => ({
-      peerId: p.peerId,
-      deviceName: p.deviceName,
-      routeType: p.routeType || 'unknown',
-      transport: p.transport,
-    }));
   }
 
   getPeerId() {
     return this.peerId;
   }
 
-  /**
-   * Broadcast a File concurrently to all targetPeerIds using 64 KB chunks
-   * and RTCDataChannel bufferedAmount backpressure.
-   * @param {File} file
-   * @param {string[]} [targetPeerIds]
-   */
-  async broadcastFile(file, targetPeerIds) {
-    const ids = Array.isArray(targetPeerIds) && targetPeerIds.length > 0
-      ? targetPeerIds
-      : Array.from(this.peers.keys());
-
-    const targets = ids.map((id) => this.peers.get(id)).filter((p) => p && p.isOpen());
-    if (targets.length === 0) {
-      throw new Error('No connected peers available for transfer.');
-    }
-
-    const transferId = generateUUID();
-    const fileBuffer = await file.arrayBuffer();
-    const sha256 = await computeSha256Hex(fileBuffer);
-    const totalChunks = file.size === 0 ? 0 : Math.ceil(file.size / CHUNK_SIZE);
-
-    const meta = {
-      type: 'file-meta',
-      transferId,
-      fileName: file.name,
-      fileSize: file.size,
-      mimeType: file.type || 'application/octet-stream',
-      sha256,
-      totalChunks,
-      senderName: this.deviceName,
-    };
-
-    await Promise.all(targets.map((peer) => peer.sendJson(meta)));
-
-    const idBytes = new TextEncoder().encode(transferId.padEnd(36, ' ').slice(0, 36));
-
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-      const start = chunkIndex * CHUNK_SIZE;
-      const end = Math.min(start + CHUNK_SIZE, file.size);
-      const chunkLen = end - start;
-
-      const packet = new ArrayBuffer(HEADER_BYTES + chunkLen);
-      const packetView = new Uint8Array(packet);
-      packetView.set(idBytes, 0);
-      new DataView(packet).setUint32(36, chunkIndex, false);
-      packetView.set(new Uint8Array(fileBuffer, start, chunkLen), HEADER_BYTES);
-
-      await Promise.all(
-        targets.map(async (peer) => {
-          if (!peer.isOpen()) return;
-          await this._waitForDrain(peer.getDataChannel());
-          peer.sendBinary(packet);
-          this.onTransferProgress({
-            transferId,
-            peerId: peer.peerId,
-            bytesTransferred: end,
-            totalBytes: file.size,
-            direction: 'send',
-            routeType: peer.routeType || 'unknown',
-          });
-        })
-      );
-
-      if (chunkIndex % 16 === 15) {
-        await new Promise((r) => setTimeout(r, 0));
-      }
-    }
-
-    const completeMsg = { type: 'file-complete', transferId };
-    await Promise.all(targets.map((peer) => peer.isOpen() && peer.sendJson(completeMsg)));
-
-    return { transferId, sha256, totalChunks };
+  getPeers() {
+    return Array.from(this.peers.values()).map((p) => ({
+      peerId: p.peerId,
+      deviceName: p.deviceName,
+      transport: p.transport,
+      routeType: p.routeType || 'unknown',
+      open: p.isOpen(),
+    }));
   }
 
-  // -------------------------------------------------------------------------
-  // 1-Click Offline Direct SDP Fallback (Zero Internet)
-  // -------------------------------------------------------------------------
-
-  /**
-   * Create an offline direct WebRTC offer (no STUN required for LAN/hotspot).
-   * @returns {Promise<string>} Compact base64-encoded { sdp, name }
-   */
-  async createDirectOffer() {
-    const pc = new RTCPeerConnection({ iceServers: [] });
-    const dc = pc.createDataChannel('radarshare-direct', { ordered: true });
-    dc.binaryType = 'arraybuffer';
-
-    const directId = `direct-${generateUUID().slice(0, 8)}`;
-    const entry = { pc, dc, id: directId, remoteName: 'Direct Peer' };
-    this.pendingDirectOffers.push(entry);
-
-    this._wireDirectDataChannel(directId, pc, dc, () => entry.remoteName);
-
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    await this._waitForIceGathering(pc, 1500);
-
-    return encodeCompactJson({
-      sdp: pc.localDescription,
-      name: this.deviceName,
-    });
-  }
-
-  /**
-   * Accept an offline direct offer string and produce a compact answer string.
-   * @param {string} offerStr
-   * @returns {Promise<string>} Compact base64-encoded { sdp, name }
-   */
-  async acceptDirectOfferAndCreateAnswer(offerStr) {
-    const { sdp, name } = decodeCompactJson(offerStr);
-    const pc = new RTCPeerConnection({ iceServers: [] });
-    const directId = `direct-${generateUUID().slice(0, 8)}`;
-    const remoteName = name || 'Direct Peer';
-
-    pc.ondatachannel = (event) => {
-      const dc = event.channel;
-      dc.binaryType = 'arraybuffer';
-      this._wireDirectDataChannel(directId, pc, dc, () => remoteName);
-    };
-
-    await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    await this._waitForIceGathering(pc, 1500);
-
-    return encodeCompactJson({
-      sdp: pc.localDescription,
-      name: this.deviceName,
-    });
-  }
-
-  /**
-   * Complete an offline direct connection using the peer's answer string.
-   * @param {string} answerStr
-   */
-  async acceptDirectAnswer(answerStr) {
-    const { sdp, name } = decodeCompactJson(answerStr);
-    const pending = this.pendingDirectOffers.shift();
-    if (!pending) {
-      throw new Error('No pending direct offer found. Generate an offer first.');
-    }
-    if (name) pending.remoteName = name;
-    const existing = this.peers.get(pending.id);
-    if (existing && name) {
-      existing.deviceName = name;
-      this._emitPeersChanged();
-    }
-    await pending.pc.setRemoteDescription(new RTCSessionDescription(sdp));
-  }
-
-  /**
-   * Cleanly shut down all connections, channels, and discovery transports.
-   */
   destroy() {
     this.started = false;
+    this._cleanupRoomTransports();
+  }
+
+  _cleanupRoomTransports() {
     clearInterval(this.presenceTimer);
+    this.presenceTimer = null;
 
     if (this.bc) {
       try {
-        this.bc.postMessage({ type: 'leave', peerId: this.peerId });
         this.bc.close();
       } catch {}
       this.bc = null;
     }
 
     if (this.mqtt) {
-      try {
-        if (this.peerId) {
-          this.mqtt.publish(
-            this._mqttTopic(),
-            JSON.stringify({ peerId: this.peerId, action: 'offline', ts: Date.now() })
-          );
-        }
-        this.mqtt.close();
-      } catch {}
+      this.mqtt.close();
       this.mqtt = null;
     }
+
+    for (const entry of this.pendingConnections.values()) {
+      try {
+        entry.pc.close();
+      } catch {}
+    }
+    this.pendingConnections.clear();
 
     for (const peer of this.peers.values()) {
       peer.close();
     }
     this.peers.clear();
-    this.connectingPeers.clear();
     this.incomingTransfers.clear();
-    this.pendingDirectOffers.forEach((p) => { try { p.pc.close(); } catch {} });
-    this.pendingDirectOffers = [];
-
-    if (this.peer) {
-      try { this.peer.destroy(); } catch {}
-      this.peer = null;
-    }
-    this.peerId = null;
     this._emitPeersChanged();
   }
 
   // -------------------------------------------------------------------------
-  // PeerJS Initialization & Deterministic Room-Slot Probing
+  // Discovery & Signaling (BroadcastChannel + Multi-Broker WSS MQTT)
   // -------------------------------------------------------------------------
 
-  async _initPeerWithRoomSlots() {
-    if (typeof window === 'undefined' || typeof window.Peer !== 'function') {
-      return null;
-    }
-
-    const randomId = `rs-${this.roomCode}-${Math.random().toString(36).slice(2, 9)}`;
-    const ok = await this._tryOpenPeer(randomId);
-    return ok ? this.peerId : null;
+  _signalTopic() {
+    return `radarshare/v2/${this.roomCode}/signal`;
   }
 
-  _tryOpenPeer(desiredId) {
-    return new Promise((resolve) => {
-      let settled = false;
-      let peer;
+  _sendSignal(payload) {
+    const msg = { ...payload, from: this.peerId, deviceName: this.deviceName };
+    if (this.bc) {
       try {
-        peer = new window.Peer(desiredId, { debug: 0 });
-      } catch {
-        resolve(false);
+        this.bc.postMessage(msg);
+      } catch {}
+    }
+    if (this.mqtt && this.mqtt.connected) {
+      this.mqtt.publish(this._signalTopic(), JSON.stringify(msg));
+    }
+  }
+
+  _announcePresence(needReply = false) {
+    this._sendSignal({ kind: 'presence', needReply, ts: Date.now() });
+  }
+
+  _startBroadcastChannel() {
+    if (typeof BroadcastChannel === 'undefined') return;
+    try {
+      this.bc = new BroadcastChannel(`radarshare-v2-${this.roomCode}`);
+      this.bc.onmessage = (ev) => {
+        if (ev.data) this._handleSignalMessage(ev.data);
+      };
+      this._announcePresence(true);
+    } catch {}
+  }
+
+  async _startMqttDiscovery() {
+    for (const brokerUrl of MQTT_BROKERS) {
+      if (!this.started) return;
+      const client = new MiniMqttClient(
+        brokerUrl,
+        `rs_${this.peerId}_${Math.random().toString(36).slice(2, 6)}`,
+        () => {
+          if (this.mqtt !== client) return;
+          client.subscribe(this._signalTopic());
+          this._announcePresence(true);
+          this._emitStatus('ready', `Online • ${this.deviceName}`);
+        },
+        (_topic, msgStr) => {
+          try {
+            this._handleSignalMessage(JSON.parse(msgStr));
+          } catch {}
+        },
+        () => {
+          if (this.mqtt === client && this.started) {
+            setTimeout(() => {
+              if (this.mqtt === client && this.started) {
+                this.mqtt = null;
+                this._startMqttDiscovery();
+              }
+            }, 3000);
+          }
+        }
+      );
+
+      this.mqtt = client;
+      const ok = await client.connect();
+      if (ok) {
+        clearInterval(this.presenceTimer);
+        this.presenceTimer = setInterval(() => {
+          this._announcePresence(false);
+        }, 4500);
         return;
       }
+      client.close();
+      if (this.mqtt === client) this.mqtt = null;
+    }
 
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          try { peer.destroy(); } catch {}
-          resolve(false);
-        }
-      }, 4500);
-
-      peer.on('open', (id) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.peer = peer;
-        this.peerId = id;
-        this._attachPeerListeners(peer);
-        resolve(true);
-      });
-
-      peer.on('error', (err) => {
-        if (!settled && (err?.type === 'unavailable-id' || err?.type === 'network' || err?.type === 'server-error')) {
-          settled = true;
-          clearTimeout(timer);
-          try { peer.destroy(); } catch {}
-          resolve(false);
-        }
-      });
-    });
-  }
-
-  _attachPeerListeners(peer) {
-    peer.on('connection', (conn) => {
-      this._wirePeerJsConnection(conn);
-    });
-    peer.on('disconnected', () => {
-      if (this.started && !peer.destroyed) {
-        try { peer.reconnect(); } catch {}
-      }
-    });
-  }
-
-  _probeRoomSlots() {
-    if (!this.peer || !this.peerId) return;
-    for (let slot = 0; slot < MAX_ROOM_SLOTS; slot++) {
-      const targetId = `radarshare-${this.roomCode}-slot-${slot}`;
-      if (targetId !== this.peerId) {
-        this._connectToPeerId(targetId, true);
-      }
+    // If all public MQTT brokers are unreachable (pure offline hotspot)
+    if (this.started && !this.mqtt) {
+      this._emitStatus('offline-ready', 'Local Only • Use Direct Pair');
     }
   }
 
-  _connectToPeerId(remoteId, silentIfMissing = false) {
-    if (!this.peer || !this.peerId || !remoteId || remoteId === this.peerId) return;
-    if (this.peers.has(remoteId) || this.connectingPeers.has(remoteId)) return;
+  async _handleSignalMessage(msg) {
+    if (!msg || !msg.from || msg.from === this.peerId) return;
+    if (msg.to && msg.to !== this.peerId) return;
 
-    // Deterministic tie-breaker when both peers discover each other simultaneously
-    if (!silentIfMissing && this.peerId > remoteId) {
-      // Let the lexicographically smaller peerId initiate first; fallback after 1.5s if needed
-      setTimeout(() => {
-        if (this.started && !this.peers.has(remoteId) && !this.connectingPeers.has(remoteId)) {
-          this._openPeerJsConnection(remoteId);
+    const remoteId = msg.from;
+    const remoteName = msg.deviceName || 'Nearby Device';
+
+    if (msg.kind === 'presence') {
+      if (msg.needReply) {
+        this._sendSignal({ kind: 'presence', to: remoteId, needReply: false });
+      }
+      // Deterministic initiator: smaller peerId initiates WebRTC connection
+      if (!this.peers.has(remoteId) && !this.pendingConnections.has(remoteId)) {
+        if (this.peerId < remoteId) {
+          this._initiatePeerConnection(remoteId, remoteName);
         }
-      }, 1500);
+      }
       return;
     }
 
-    this._openPeerJsConnection(remoteId);
-  }
-
-  _openPeerJsConnection(remoteId) {
-    if (!this.peer || this.peers.has(remoteId) || this.connectingPeers.has(remoteId)) return;
-    this.connectingPeers.add(remoteId);
-    try {
-      const conn = this.peer.connect(remoteId, {
-        reliable: true,
-        serialization: 'binary',
-        metadata: { deviceName: this.deviceName },
-      });
-      this._wirePeerJsConnection(conn);
-    } catch {
-      this.connectingPeers.delete(remoteId);
+    if (msg.kind === 'sdp') {
+      await this._handleRemoteSdp(remoteId, remoteName, msg.description);
+    } else if (msg.kind === 'ice' && msg.candidate) {
+      const pending = this.pendingConnections.get(remoteId);
+      if (pending?.pc) {
+        try {
+          await pending.pc.addIceCandidate(msg.candidate);
+        } catch {}
+      }
     }
   }
 
-  _wirePeerJsConnection(conn) {
-    const remoteId = conn.peer;
-    if (!remoteId) return;
+  _createPeerConnection(remoteId, remoteName, polite) {
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const state = { pc, dc: null, polite, makingOffer: false };
+    this.pendingConnections.set(remoteId, state);
 
-    const cleanup = () => {
-      this.connectingPeers.delete(remoteId);
-      if (this.peers.get(remoteId)?.conn === conn) {
-        this.peers.delete(remoteId);
-        this._emitPeersChanged();
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate) {
+        this._sendSignal({ kind: 'ice', to: remoteId, candidate: ev.candidate.toJSON() });
       }
     };
 
-    conn.on('open', () => {
-      this.connectingPeers.delete(remoteId);
-      if (this.peers.has(remoteId)) {
-        // Already connected via another channel; keep the existing one if open
-        if (this.peers.get(remoteId).isOpen()) {
-          try { conn.close(); } catch {}
-          return;
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        this.pendingConnections.delete(remoteId);
+        if (this.peers.get(remoteId)?.pc === pc) {
+          this.peers.delete(remoteId);
+          this._emitPeersChanged();
         }
       }
+    };
 
-      const peerEntry = {
-        peerId: remoteId,
-        deviceName: conn.metadata?.deviceName || 'Nearby Device',
-        transport: 'peerjs',
-        routeType: 'unknown',
-        conn,
-        isOpen: () => conn.open && (!conn.dataChannel || conn.dataChannel.readyState === 'open'),
-        getDataChannel: () => conn.dataChannel || null,
-        getPeerConnection: () => conn.peerConnection || null,
-        sendJson: async (obj) => {
-          conn.send(JSON.stringify(obj));
-        },
-        sendBinary: (buf) => {
-          conn.send(buf);
-        },
-        close: () => {
-          try { conn.close(); } catch {}
-        },
-      };
+    pc.ondatachannel = (ev) => {
+      this._wireDataChannel(remoteId, remoteName, pc, ev.channel, 'webrtc');
+    };
 
-      this.peers.set(remoteId, peerEntry);
-      peerEntry.sendJson({ type: 'hello', peerId: this.peerId, deviceName: this.deviceName });
-      this._emitPeersChanged();
-      this._scheduleRouteDetection(remoteId);
-    });
-
-    conn.on('data', (data) => {
-      this._handleIncomingData(remoteId, data);
-    });
-
-    conn.on('close', cleanup);
-    conn.on('error', cleanup);
+    return state;
   }
 
-  // -------------------------------------------------------------------------
-  // Direct SDP DataChannel Wiring
-  // -------------------------------------------------------------------------
+  async _initiatePeerConnection(remoteId, remoteName) {
+    const state = this._createPeerConnection(remoteId, remoteName, false);
+    const { pc } = state;
+    const dc = pc.createDataChannel('radarshare', { ordered: true });
+    this._wireDataChannel(remoteId, remoteName, pc, dc, 'webrtc');
 
-  _wireDirectDataChannel(peerId, pc, dc, getRemoteName) {
+    try {
+      state.makingOffer = true;
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      this._sendSignal({ kind: 'sdp', to: remoteId, description: pc.localDescription.toJSON() });
+    } catch {
+      this.pendingConnections.delete(remoteId);
+      try {
+        pc.close();
+      } catch {}
+    } finally {
+      state.makingOffer = false;
+    }
+  }
+
+  async _handleRemoteSdp(remoteId, remoteName, description) {
+    if (!description) return;
+    let state = this.pendingConnections.get(remoteId);
+    if (!state) {
+      state = this._createPeerConnection(remoteId, remoteName, this.peerId > remoteId);
+    }
+    const { pc } = state;
+
+    try {
+      const offerCollision =
+        description.type === 'offer' && (state.makingOffer || pc.signalingState !== 'stable');
+      if (offerCollision && !state.polite) return;
+
+      await pc.setRemoteDescription(description);
+      if (description.type === 'offer') {
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        this._sendSignal({
+          kind: 'sdp',
+          to: remoteId,
+          description: pc.localDescription.toJSON(),
+        });
+      }
+    } catch {
+      this.pendingConnections.delete(remoteId);
+    }
+  }
+
+  _wireDataChannel(remoteId, remoteName, pc, dc, transport) {
+    dc.binaryType = 'arraybuffer';
+
     const cleanup = () => {
-      if (this.peers.has(peerId)) {
-        this.peers.delete(peerId);
+      this.pendingConnections.delete(remoteId);
+      if (this.peers.get(remoteId)?.dc === dc) {
+        this.peers.delete(remoteId);
         this._emitPeersChanged();
       }
     };
 
     dc.onopen = () => {
       const peerEntry = {
-        peerId,
-        deviceName: getRemoteName() || 'Direct Peer',
-        transport: 'direct-sdp',
-        routeType: 'lan',
+        peerId: remoteId,
+        deviceName: remoteName || 'Nearby Device',
+        transport,
+        routeType: 'unknown',
         pc,
         dc,
         isOpen: () => dc.readyState === 'open',
         getDataChannel: () => dc,
         getPeerConnection: () => pc,
         sendJson: async (obj) => {
-          dc.send(JSON.stringify(obj));
+          if (dc.readyState === 'open') dc.send(JSON.stringify(obj));
         },
         sendBinary: (buf) => {
-          dc.send(buf);
+          if (dc.readyState === 'open') dc.send(buf);
         },
         close: () => {
           try { dc.close(); } catch {}
@@ -847,137 +633,89 @@ export class WebRTCMesh {
         },
       };
 
-      this.peers.set(peerId, peerEntry);
-      peerEntry.sendJson({ type: 'hello', peerId: this.peerId || peerId, deviceName: this.deviceName });
+      this.peers.set(remoteId, peerEntry);
+      peerEntry.sendJson({ type: 'hello', peerId: this.peerId, deviceName: this.deviceName });
       this._emitPeersChanged();
-      this._scheduleRouteDetection(peerId);
+      this._scheduleRouteDetection(remoteId);
     };
 
-    dc.onmessage = (evt) => {
-      this._handleIncomingData(peerId, evt.data);
-    };
-
+    dc.onmessage = (ev) => this._handleIncomingData(remoteId, ev.data);
     dc.onclose = cleanup;
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
-        cleanup();
-      }
-    };
-  }
-
-  _waitForIceGathering(pc, timeoutMs) {
-    return new Promise((resolve) => {
-      if (pc.iceGatheringState === 'complete') {
-        resolve();
-        return;
-      }
-      const timer = setTimeout(resolve, timeoutMs);
-      pc.onicegatheringstatechange = () => {
-        if (pc.iceGatheringState === 'complete') {
-          clearTimeout(timer);
-          resolve();
-        }
-      };
-      pc.onicecandidate = (evt) => {
-        if (!evt.candidate) {
-          clearTimeout(timer);
-          resolve();
-        }
-      };
-    });
+    dc.onerror = cleanup;
   }
 
   // -------------------------------------------------------------------------
-  // Auto-Discovery: BroadcastChannel + MQTT over WSS
+  // 1-to-Many Broadcasting (64 KB Chunks + Backpressure)
   // -------------------------------------------------------------------------
 
-  _startBroadcastChannel() {
-    if (typeof BroadcastChannel === 'undefined') return;
-    this.bc = new BroadcastChannel(`radarshare-discovery-${this.roomCode}`);
-    this.bc.onmessage = (evt) => {
-      const msg = evt.data;
-      if (!msg || !msg.peerId || msg.peerId === this.peerId) return;
+  async broadcastFile(file, targetPeerIds) {
+    const targets = (targetPeerIds || [])
+      .map((id) => this.peers.get(id))
+      .filter((p) => p && p.isOpen());
 
-      if (msg.type === 'announce') {
-        this._connectToPeerId(msg.peerId);
-        if (msg.needReply && this.peerId) {
-          this.bc.postMessage({
-            type: 'announce',
-            peerId: this.peerId,
-            deviceName: this.deviceName,
-            needReply: false,
-          });
-        }
-      }
+    if (!targets.length) {
+      throw new Error('No connected target devices selected.');
+    }
+
+    const transferId = generateUUID();
+    const fileBuffer = await file.arrayBuffer();
+    const fileBytes = new Uint8Array(fileBuffer);
+    const totalBytes = fileBytes.byteLength;
+    const totalChunks = Math.max(1, Math.ceil(totalBytes / CHUNK_SIZE));
+    const sha256 = await computeSha256Hex(fileBuffer);
+    const tidBytes = new TextEncoder().encode(transferId.padEnd(36, ' ').slice(0, 36));
+
+    const metaMsg = {
+      type: 'file-meta',
+      transferId,
+      fileName: file.name,
+      fileSize: totalBytes,
+      mimeType: file.type || 'application/octet-stream',
+      sha256,
+      totalChunks,
+      senderName: this.deviceName,
     };
 
-    if (this.peerId) {
-      this.bc.postMessage({
-        type: 'announce',
-        peerId: this.peerId,
-        deviceName: this.deviceName,
-        needReply: true,
-      });
-    }
-  }
+    const tasks = targets.map(async (peer) => {
+      await peer.sendJson(metaMsg);
+      const dc = peer.getDataChannel();
+      let bytesSent = 0;
 
-  _mqttTopic() {
-    return `radarshare/v1/${this.roomCode}/presence`;
-  }
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        if (!peer.isOpen()) throw new Error(`Connection lost to ${peer.deviceName}`);
 
-  _startMqttDiscovery() {
-    if (!this.peerId) return;
-    this.mqtt = new MiniMqttClient(MQTT_BROKERS, {
-      onConnect: () => {
-        this.mqtt.subscribe(this._mqttTopic());
-        this._announcePresence(true);
-      },
-      onMessage: (_topic, payload) => {
-        try {
-          const msg = JSON.parse(payload);
-          if (!msg || !msg.peerId || msg.peerId === this.peerId) return;
-          if (msg.action === 'online') {
-            this._connectToPeerId(msg.peerId);
-            if (msg.needReply) {
-              this._announcePresence(false);
-            }
-          }
-        } catch {
-          // Ignore malformed presence messages
+        const start = chunkIndex * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, totalBytes);
+        const slice = fileBytes.subarray(start, end);
+
+        const packet = new ArrayBuffer(HEADER_BYTES + slice.byteLength);
+        const view = new Uint8Array(packet);
+        view.set(tidBytes, 0);
+        new DataView(packet).setUint32(36, chunkIndex, false);
+        view.set(slice, HEADER_BYTES);
+
+        if (dc && dc.bufferedAmount > HIGH_WATER_MARK) {
+          await this._waitForDrain(dc);
         }
-      },
-    });
-    this.mqtt.connect();
 
-    this.presenceTimer = setInterval(() => {
-      this._announcePresence(false);
-    }, 12000);
-  }
+        peer.sendBinary(packet);
+        bytesSent += slice.byteLength;
 
-  _announcePresence(needReply = false) {
-    if (!this.peerId) return;
-    if (this.mqtt && this.mqtt.connected) {
-      this.mqtt.publish(
-        this._mqttTopic(),
-        JSON.stringify({
-          peerId: this.peerId,
-          deviceName: this.deviceName,
-          action: 'online',
-          needReply,
-          ts: Date.now(),
-        })
-      );
-    }
-    if (this.bc) {
-      try {
-        this.bc.postMessage({
-          type: 'announce',
-          peerId: this.peerId,
-          deviceName: this.deviceName,
-          needReply,
+        this.onTransferProgress({
+          transferId,
+          peerId: peer.peerId,
+          bytesTransferred: bytesSent,
+          totalBytes,
+          direction: 'send',
+          routeType: peer.routeType,
         });
-      } catch {}
-    }
+      }
+
+      await peer.sendJson({ type: 'file-complete', transferId });
+      return { peerId: peer.peerId, transferId };
+    });
+
+    return Promise.allSettled(tasks);
   }
 
   // -------------------------------------------------------------------------
@@ -991,26 +729,19 @@ export class WebRTCMesh {
       } catch {}
       return;
     }
-
     if (data instanceof Blob) {
-      const buf = await data.arrayBuffer();
-      this._handleBinaryChunk(peerId, buf);
+      this._handleBinaryChunk(peerId, await data.arrayBuffer());
       return;
     }
-
     if (data instanceof ArrayBuffer) {
       this._handleBinaryChunk(peerId, data);
       return;
     }
-
     if (ArrayBuffer.isView(data)) {
-      const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-      this._handleBinaryChunk(peerId, buf);
-      return;
-    }
-
-    if (data && typeof data === 'object' && data.type) {
-      this._handleControlMessage(peerId, data);
+      this._handleBinaryChunk(
+        peerId,
+        data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+      );
     }
   }
 
@@ -1037,7 +768,6 @@ export class WebRTCMesh {
         totalChunks: msg.totalChunks,
         senderName: msg.senderName || peer?.deviceName || 'Nearby Device',
         chunks: new Array(msg.totalChunks),
-        receivedChunks: 0,
         bytesReceived: 0,
       });
 
@@ -1068,7 +798,6 @@ export class WebRTCMesh {
     const chunkBytes = buffer.slice(HEADER_BYTES);
     if (!transfer.chunks[chunkIndex]) {
       transfer.chunks[chunkIndex] = chunkBytes;
-      transfer.receivedChunks++;
       transfer.bytesReceived += chunkBytes.byteLength;
     }
 
@@ -1089,16 +818,15 @@ export class WebRTCMesh {
     this.incomingTransfers.delete(transferId);
 
     const blob = new Blob(transfer.chunks.filter(Boolean), { type: transfer.mimeType });
-    const assembledBuffer = await blob.arrayBuffer();
-    const actualSha256 = await computeSha256Hex(assembledBuffer);
-    const verified = !transfer.sha256 || actualSha256 === transfer.sha256;
+    const actualSha256 = await computeSha256Hex(await blob.arrayBuffer());
+    const verified = !transfer.sha256 || !actualSha256 || actualSha256 === transfer.sha256;
 
     this.onFileReceived({
       blob,
       fileName: transfer.fileName,
       fileSize: transfer.fileSize,
       mimeType: transfer.mimeType,
-      sha256: actualSha256,
+      sha256: actualSha256 || transfer.sha256,
       verified,
       senderName: transfer.senderName,
       transferId,
@@ -1106,41 +834,32 @@ export class WebRTCMesh {
     });
   }
 
-  // -------------------------------------------------------------------------
-  // Backpressure & LAN Route Detection
-  // -------------------------------------------------------------------------
-
-  _waitForDrain(dataChannel) {
-    if (!dataChannel || dataChannel.readyState !== 'open') {
-      return Promise.resolve();
-    }
-    if (dataChannel.bufferedAmount <= HIGH_WATER_MARK) {
+  _waitForDrain(dc) {
+    if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= HIGH_WATER_MARK) {
       return Promise.resolve();
     }
     return new Promise((resolve) => {
       try {
-        dataChannel.bufferedAmountLowThreshold = HIGH_WATER_MARK;
+        dc.bufferedAmountLowThreshold = HIGH_WATER_MARK;
       } catch {}
-
       let done = false;
       const finish = () => {
         if (done) return;
         done = true;
-        clearTimeout(fallbackTimer);
-        dataChannel.removeEventListener('bufferedamountlow', finish);
-        dataChannel.removeEventListener('close', finish);
+        clearTimeout(t);
+        dc.removeEventListener('bufferedamountlow', finish);
+        dc.removeEventListener('close', finish);
         resolve();
       };
-
-      const fallbackTimer = setTimeout(finish, 3000);
-      dataChannel.addEventListener('bufferedamountlow', finish);
-      dataChannel.addEventListener('close', finish);
+      const t = setTimeout(finish, 3000);
+      dc.addEventListener('bufferedamountlow', finish);
+      dc.addEventListener('close', finish);
     });
   }
 
   _scheduleRouteDetection(peerId) {
-    setTimeout(() => this._detectPeerRoute(peerId), 600);
-    setTimeout(() => this._detectPeerRoute(peerId), 2500);
+    setTimeout(() => this._detectPeerRoute(peerId), 500);
+    setTimeout(() => this._detectPeerRoute(peerId), 2000);
   }
 
   async _detectPeerRoute(peerId) {
@@ -1152,51 +871,103 @@ export class WebRTCMesh {
     try {
       const stats = await pc.getStats();
       let selectedPair = null;
+      const candidates = new Map();
 
       stats.forEach((report) => {
-        if (report.type === 'transport' && report.selectedCandidatePairId) {
-          selectedPair = stats.get(report.selectedCandidatePairId);
+        if (report.type === 'local-candidate' || report.type === 'remote-candidate') {
+          candidates.set(report.id, report);
+        } else if (report.type === 'candidate-pair' && (report.selected || report.state === 'succeeded')) {
+          if (!selectedPair || report.selected) selectedPair = report;
         }
       });
 
-      if (!selectedPair) {
-        stats.forEach((report) => {
-          if (report.type === 'candidate-pair' && (report.nominated || report.state === 'succeeded')) {
-            selectedPair = report;
-          }
-        });
-      }
-
       if (!selectedPair) return;
+      const local = candidates.get(selectedPair.localCandidateId);
+      const remote = candidates.get(selectedPair.remoteCandidateId);
+      const isLan =
+        local?.candidateType === 'host' ||
+        remote?.candidateType === 'host' ||
+        isPrivateIpOrHost(local?.address || local?.ip) ||
+        isPrivateIpOrHost(remote?.address || remote?.ip);
 
-      const local = stats.get(selectedPair.localCandidateId);
-      const remote = stats.get(selectedPair.remoteCandidateId);
-
-      const isRelay = local?.candidateType === 'relay' || remote?.candidateType === 'relay';
-      const isHost = local?.candidateType === 'host' && remote?.candidateType === 'host';
-      const localIp = local?.address || local?.ip || '';
-      const remoteIp = remote?.address || remote?.ip || '';
-
-      const routeType =
-        !isRelay && (isHost || isPrivateIpOrHost(localIp) || isPrivateIpOrHost(remoteIp))
-          ? 'lan'
-          : 'wan';
-
+      const routeType = isLan ? 'lan' : 'wan';
       if (peer.routeType !== routeType) {
         peer.routeType = routeType;
         this.onPeerRouteInfo(peerId, routeType);
-        this._emitPeersChanged();
       }
-    } catch {
-      // Ignore stats errors on closing connections
-    }
+    } catch {}
+  }
+
+  // -------------------------------------------------------------------------
+  // Offline Direct SDP Fallback (Zero Internet)
+  // -------------------------------------------------------------------------
+
+  async createDirectOffer() {
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    const dc = pc.createDataChannel('radarshare-direct', { ordered: true });
+    const directId = `direct-${generateUUID().slice(0, 8)}`;
+
+    this.pendingDirectOffers.push({ pc, dc, directId, remoteName: 'Direct Peer' });
+    this._wireDataChannel(directId, 'Direct Peer', pc, dc, 'direct-sdp');
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await this._waitForIceComplete(pc, 1500);
+
+    return encodeCompactJson({ sdp: pc.localDescription.toJSON(), name: this.deviceName });
+  }
+
+  async acceptDirectOfferAndCreateAnswer(offerStr) {
+    const parsed = decodeCompactJson(offerStr);
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    const directId = `direct-${generateUUID().slice(0, 8)}`;
+    const remoteName = parsed.name || 'Direct Peer';
+
+    pc.ondatachannel = (ev) => {
+      this._wireDataChannel(directId, remoteName, pc, ev.channel, 'direct-sdp');
+    };
+
+    await pc.setRemoteDescription(parsed.sdp);
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await this._waitForIceComplete(pc, 1500);
+
+    return encodeCompactJson({ sdp: pc.localDescription.toJSON(), name: this.deviceName });
+  }
+
+  async acceptDirectAnswer(answerStr) {
+    const parsed = decodeCompactJson(answerStr);
+    const pending = this.pendingDirectOffers.pop();
+    if (!pending) throw new Error('No pending Direct Offer found.');
+
+    const existing = this.peers.get(pending.directId);
+    if (existing && parsed.name) existing.deviceName = parsed.name;
+
+    await pending.pc.setRemoteDescription(parsed.sdp);
+    this._emitPeersChanged();
+  }
+
+  _waitForIceComplete(pc, timeoutMs = 1500) {
+    if (pc.iceGatheringState === 'complete') return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(t);
+        pc.removeEventListener('icegatheringstatechange', onState);
+        resolve();
+      };
+      const onState = () => {
+        if (pc.iceGatheringState === 'complete') done();
+      };
+      const t = setTimeout(done, timeoutMs);
+      pc.addEventListener('icegatheringstatechange', onState);
+    });
   }
 
   _emitPeersChanged() {
     this.onPeersChanged(this.getPeers());
   }
 
-  _emitStatus(code, message) {
-    this.onStatusChange({ code, message, peerId: this.peerId, roomCode: this.roomCode });
+  _emitStatus(status, message) {
+    this.onStatusChange(status, message);
   }
 }

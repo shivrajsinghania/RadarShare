@@ -1,4 +1,4 @@
-const CACHE_NAME = 'radarshare-shell-v2';
+const CACHE_NAME = 'radarshare-shell-v3';
 
 const APP_SHELL_URLS = [
   './',
@@ -14,7 +14,6 @@ const APP_SHELL_URLS = [
 ];
 
 const CDN_URLS = [
-  'https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js',
   'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js',

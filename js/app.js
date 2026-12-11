@@ -31,6 +31,8 @@ const el = {
   deviceNameInput: document.getElementById('device-name-input'),
   roomCodeInput: document.getElementById('room-code-input'),
   joinRoomBtn: document.getElementById('join-room-btn'),
+  copyRoomLinkBtn: document.getElementById('copy-room-link-btn'),
+  emptyRoomLabel: document.getElementById('empty-room-label'),
   offlineSdpBtn: document.getElementById('offline-sdp-btn'),
   statusPill: document.getElementById('connection-status-pill'),
 
@@ -187,6 +189,7 @@ const initialRoomCode =
 
 el.deviceNameInput.value = initialDeviceName;
 el.roomCodeInput.value = initialRoomCode;
+if (el.emptyRoomLabel) el.emptyRoomLabel.textContent = initialRoomCode;
 
 const mesh = new WebRTCMesh({
   deviceName: initialDeviceName,
@@ -745,16 +748,23 @@ function wireEvents() {
   });
 
   const handleJoinRoom = async () => {
-    const code = el.roomCodeInput.value.trim() || 'RADAR-101';
+    const code = (el.roomCodeInput.value.trim() || 'RADAR-101').toUpperCase();
     el.roomCodeInput.value = code;
+    if (el.emptyRoomLabel) el.emptyRoomLabel.textContent = code;
     localStorage.setItem(STORAGE_KEYS.ROOM_CODE, code);
     await mesh.setRoomCode(code);
-    showToast(`Joined radar room "${code}"`, 'info');
+    showToast(`Joined room ${code}`, 'info');
   };
 
   el.joinRoomBtn.addEventListener('click', handleJoinRoom);
   el.roomCodeInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') handleJoinRoom();
+  });
+
+  el.copyRoomLinkBtn?.addEventListener('click', () => {
+    const code = (el.roomCodeInput.value.trim() || 'RADAR-101').toUpperCase();
+    const shareUrl = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(code)}`;
+    copyText(shareUrl, 'Room link');
   });
 
   // Drop Zone & File Picker
