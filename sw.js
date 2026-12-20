@@ -1,11 +1,11 @@
-const CACHE_NAME = 'radarshare-shell-v7';
+const CACHE_NAME = 'radarshare-shell-v9';
 
 const APP_SHELL_URLS = [
   './',
   './index.html',
   './styles.css',
   './manifest.json',
-  './icons/icon.svg',
+  './assets/icon.svg',
   './js/app.js',
   './js/webrtc-mesh.js',
   './js/preview-engine.js',
@@ -66,9 +66,7 @@ self.addEventListener('install', (event) => {
             if (response && response.ok) {
               await cache.put(url, response);
             }
-          } catch (_) {
-            // Ignore individual fetch failures during install so offline/partial setups don't block SW activation
-          }
+          } catch (_) {}
         })
       );
       await self.skipWaiting();
@@ -120,7 +118,6 @@ async function handleShareTarget(request) {
       files
     });
   } catch (err) {
-    // Even if parsing fails, redirect back to app
     console.error('[SW] Share target error:', err);
   }
 
@@ -136,6 +133,11 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // NEVER intercept LAN Turbo API, SSE streams, uploads, or downloads!
+  if (url.pathname.startsWith('/api/')) {
+    return;
+  }
+
   if (req.method !== 'GET') {
     return;
   }
@@ -143,7 +145,6 @@ self.addEventListener('fetch', (event) => {
   const isSameOrigin = url.origin === self.location.origin;
   const isPinnedCdn = CDN_URLS.includes(req.url);
 
-  // Never intercept API/signaling/SSE requests (e.g. api.ipify.org, ntfy.sh)
   if (!isSameOrigin && !isPinnedCdn) {
     return;
   }
@@ -162,14 +163,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin app shell: network-first with fast 1.5s timeout fallback to cache
+  // Same-origin app shell: network-first (3s timeout) so updates always appear immediately
   event.respondWith(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 1500);
-        const networkResponse = await fetch(req, { signal: controller.signal });
+        const timer = setTimeout(() => controller.abort(), 3000);
+        const networkResponse = await fetch(req, { signal: controller.signal, cache: 'no-cache' });
         clearTimeout(timer);
         if (networkResponse && networkResponse.ok) {
           cache.put(req, networkResponse.clone());
