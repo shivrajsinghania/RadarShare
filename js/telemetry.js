@@ -107,6 +107,11 @@ function getRoutePillInfo(routeType) {
         label: 'DIRECT LOCAL LAN • 0 MB INTERNET USED',
         className: 'telemetry-pill--lan',
       };
+    case 'relay':
+      return {
+        label: 'INSTANT RELAY • CONNECTED',
+        className: 'telemetry-pill--wan',
+      };
     case 'wan':
       return {
         label: 'P2P RELAY / INTERNET',

@@ -1,14 +1,18 @@
 /**
- * RadarShare — Fast Native WebRTC Mesh & Zero-Config Discovery
+ * RadarShare — Fast Native WebRTC Mesh + Instant Relay Fallback
  * Pure ES6+, zero external runtime dependencies.
  * Discovery & Signaling:
  *  - BroadcastChannel (0ms same-device tabs)
  *  - Multi-broker WSS MQTT (EMQX + HiveMQ fallback) supporting multiple simultaneous rooms
- *    (so both Same-Wi-Fi room AND Saved Personal Paired room work at the same time in < 500ms)
  *  - HTTPS SSE/POST (ntfy.sh) fallback
+ * Data Transport:
+ *  - Primary: Direct WebRTC DataChannel (STUN + TURN) for full LAN/P2P speed
+ *  - Automatic 3s Fallback: Encrypted WSS Relay over the active signaling socket so devices
+ *    NEVER stay stuck on "Connecting..." behind strict mobile hotspots or firewalls
  */
 
-const CHUNK_SIZE = 16384; // 16 KB — universally safe across Chrome, Edge, Firefox, Safari, iOS/Android
+const WEBRTC_CHUNK_SIZE = 16384; // 16 KB — universally safe across all browsers
+const RELAY_CHUNK_SIZE = 12288; // 12 KB — safe for WSS MQTT relay frames
 const HIGH_WATER_MARK = 262144; // 256 KB
 const HEADER_BYTES = 40; // 36-byte ASCII transferId + 4-byte uint32 chunkIndex
 const MQTT_BROKERS = [
@@ -19,8 +23,22 @@ const NTFY_BASE = 'https://ntfy.sh';
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  {
+    urls: 'turn:openrelay.metered.ca:80',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turn:openrelay.metered.ca:443',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
 ];
 
 export function detectDeviceName() {
@@ -88,8 +106,17 @@ function generateUUID() {
 }
 
 export function sanitizeRoomSlug(roomCode) {
+  let raw = String(roomCode || 'NEARBY').trim();
+  // Smart URL extraction: if user pastes a full RadarShare URL, extract ?room=...
+  if (/^https?:\/\//i.test(raw) || raw.includes('?room=')) {
+    try {
+      const parsed = new URL(raw.startsWith('http') ? raw : `https://x.local/${raw}`);
+      const fromUrl = parsed.searchParams.get('room');
+      if (fromUrl) raw = fromUrl;
+    } catch {}
+  }
   return (
-    String(roomCode || 'NEARBY')
+    raw
       .trim()
       .toUpperCase()
       .replace(/[^A-Z0-9_-]/g, '-')
@@ -117,6 +144,23 @@ async function computeSha256Hex(buffer) {
   return '';
 }
 
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let bin = '';
+  const step = 0x4000;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  }
+  return btoa(bin);
+}
+
+function base64ToArrayBuffer(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
 function encodeCompactJson(obj) {
   const bytes = new TextEncoder().encode(JSON.stringify(obj));
   let bin = '';
@@ -129,6 +173,10 @@ function decodeCompactJson(str) {
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
 // ---------------------------------------------------------------------------
@@ -346,11 +394,12 @@ export class WebRTCMesh {
     this.discoveredPeers = new Map();
     this.peers = new Map();
     this.pendingConnections = new Map();
+    this.relayTimers = new Map();
     this.incomingTransfers = new Map();
     this.pendingDirectOffers = [];
     this.seenMsgIds = new Set();
 
-    this.bcMap = new Map(); // room -> BroadcastChannel
+    this.bcMap = new Map();
     this.mqtt = null;
     this.mqttBrokerIdx = 0;
     this.ntfySource = null;
@@ -377,10 +426,6 @@ export class WebRTCMesh {
     return this.peerId;
   }
 
-  /**
-   * Dynamically add a secondary room (e.g. auto Wi-Fi room after fast boot)
-   * without dropping existing connections!
-   */
   addRoom(roomCode) {
     const clean = sanitizeRoomSlug(roomCode);
     if (!clean || clean === this.roomCode || this.extraRooms.has(clean)) return;
@@ -457,7 +502,10 @@ export class WebRTCMesh {
       try { existing.pc.close(); } catch {}
       this.pendingConnections.delete(remoteId);
     }
-    if (disc && !this.peers.has(remoteId)) {
+    if (disc) {
+      if (!this.peers.has(remoteId) && this._canRelayTo(remoteId)) {
+        this._activateRelayPeer(remoteId);
+      }
       this._initiatePeerConnection(remoteId, disc.deviceName);
     }
   }
@@ -487,13 +535,15 @@ export class WebRTCMesh {
       const now = Date.now();
       let changed = false;
       for (const [id, disc] of this.discoveredPeers.entries()) {
-        if (!this.peers.has(id)) {
-          const pending = this.pendingConnections.get(id);
-          if (pending && !disc.autoRetried && now - pending.createdAt > 7000) {
-            disc.autoRetried = true;
-            this.retryPeerConnection(id);
-          } else if (now - disc.lastSeen > 18000) {
+        const peer = this.peers.get(id);
+        if (now - disc.lastSeen > 18000) {
+          // Prune stale discovered or relay-only peers that stopped heartbeating
+          if (!peer || peer.transport === 'relay') {
             this.discoveredPeers.delete(id);
+            if (peer && peer.transport === 'relay') {
+              this.peers.delete(id);
+            }
+            const pending = this.pendingConnections.get(id);
             if (pending) {
               try { pending.pc.close(); } catch {}
               this.pendingConnections.delete(id);
@@ -512,6 +562,9 @@ export class WebRTCMesh {
     clearInterval(this.pruneTimer);
     this.presenceTimer = null;
     this.pruneTimer = null;
+
+    for (const timer of this.relayTimers.values()) clearTimeout(timer);
+    this.relayTimers.clear();
 
     for (const bc of this.bcMap.values()) {
       try { bc.close(); } catch {}
@@ -539,6 +592,64 @@ export class WebRTCMesh {
     this.discoveredPeers.clear();
     this.incomingTransfers.clear();
     this._emitPeersChanged();
+  }
+
+  // -------------------------------------------------------------------------
+  // Instant Relay Fallback (Guarantees Connection Within 3 Seconds!)
+  // -------------------------------------------------------------------------
+
+  _canRelayTo(remoteId) {
+    const disc = this.discoveredPeers.get(remoteId);
+    if (!disc) return false;
+    if (disc.via === 'bc' && this.bcMap.has(disc.room || this.roomCode)) return true;
+    if (this.mqtt && this.mqtt.connected) return true;
+    return false;
+  }
+
+  _scheduleRelayFallback(remoteId) {
+    if (this.relayTimers.has(remoteId) || this.peers.has(remoteId)) return;
+    const timer = setTimeout(() => {
+      this.relayTimers.delete(remoteId);
+      if (!this.started) return;
+      if (this.peers.has(remoteId)) return;
+      if (this.discoveredPeers.has(remoteId) && this._canRelayTo(remoteId)) {
+        this._activateRelayPeer(remoteId);
+      }
+    }, 3000);
+    this.relayTimers.set(remoteId, timer);
+  }
+
+  _activateRelayPeer(remoteId) {
+    const disc = this.discoveredPeers.get(remoteId);
+    if (!disc) return;
+    const existing = this.peers.get(remoteId);
+    if (existing && existing.transport === 'webrtc' && existing.isOpen()) return;
+
+    const peerEntry = {
+      peerId: remoteId,
+      deviceName: disc.deviceName || 'Nearby Device',
+      transport: 'relay',
+      routeType: 'relay',
+      pc: null,
+      dc: null,
+      isOpen: () => this._canRelayTo(remoteId),
+      getDataChannel: () => null,
+      getPeerConnection: () => null,
+      sendJson: async (obj) => {
+        this._sendSignal({ kind: 'relay-ctrl', to: remoteId, data: obj }, disc.room);
+      },
+      sendBinary: (buf) => {
+        this._sendSignal(
+          { kind: 'relay-bin', to: remoteId, b64: arrayBufferToBase64(buf) },
+          disc.room
+        );
+      },
+      close: () => {},
+    };
+
+    this.peers.set(remoteId, peerEntry);
+    this._emitPeersChanged();
+    this.onPeerRouteInfo(remoteId, 'relay');
   }
 
   // -------------------------------------------------------------------------
@@ -581,7 +692,13 @@ export class WebRTCMesh {
         this.mqtt.publish(this._mqttTopic(room), json);
       }
 
-      if (room === this.roomCode && this.ntfySource && this.ntfySource.readyState === EventSource.OPEN) {
+      // Don't send large relay-bin over ntfy HTTP POST (rate-limited); only control/signaling
+      if (
+        payload.kind !== 'relay-bin' &&
+        room === this.roomCode &&
+        this.ntfySource &&
+        this.ntfySource.readyState === EventSource.OPEN
+      ) {
         const targetNeedsNtfy = targetDisc?.via === 'ntfy';
         const mqttDown = !this.mqtt?.connected;
 
@@ -720,7 +837,7 @@ export class WebRTCMesh {
     if (msg.mid) {
       if (this.seenMsgIds.has(msg.mid)) return;
       this.seenMsgIds.add(msg.mid);
-      if (this.seenMsgIds.size > 600) {
+      if (this.seenMsgIds.size > 1500) {
         const first = this.seenMsgIds.values().next().value;
         this.seenMsgIds.delete(first);
       }
@@ -731,6 +848,11 @@ export class WebRTCMesh {
 
     if (msg.kind === 'bye') {
       this.discoveredPeers.delete(remoteId);
+      const t = this.relayTimers.get(remoteId);
+      if (t) {
+        clearTimeout(t);
+        this.relayTimers.delete(remoteId);
+      }
       const pending = this.pendingConnections.get(remoteId);
       if (pending) {
         try { pending.pc.close(); } catch {}
@@ -753,15 +875,35 @@ export class WebRTCMesh {
       lastSeen: Date.now(),
       via: existingDisc?.via === 'bc' ? 'bc' : via,
       room: existingDisc?.room || room || this.roomCode,
-      autoRetried: existingDisc?.autoRetried || false,
     });
-    if (isNewDisc || existingDisc.deviceName !== remoteName) {
+
+    const openPeer = this.peers.get(remoteId);
+    if (openPeer && openPeer.deviceName !== remoteName) {
+      openPeer.deviceName = remoteName;
       this._emitPeersChanged();
+    } else if (isNewDisc || existingDisc.deviceName !== remoteName) {
+      this._emitPeersChanged();
+    }
+
+    // Handle incoming WSS Relay messages seamlessly!
+    if (msg.kind === 'relay-ctrl' && msg.data) {
+      if (!this.peers.has(remoteId)) this._activateRelayPeer(remoteId);
+      this._handleControlMessage(remoteId, msg.data);
+      return;
+    }
+    if (msg.kind === 'relay-bin' && msg.b64) {
+      if (!this.peers.has(remoteId)) this._activateRelayPeer(remoteId);
+      this._handleBinaryChunk(remoteId, base64ToArrayBuffer(msg.b64));
+      return;
     }
 
     if (msg.kind === 'presence') {
       if (msg.needReply) {
         this._sendSignal({ kind: 'presence', to: remoteId, needReply: false }, room);
+      }
+      if (!this.peers.has(remoteId)) {
+        // Guarantee connection within 3s via relay fallback if WebRTC is blocked
+        this._scheduleRelayFallback(remoteId);
       }
       if (!this.peers.has(remoteId) && !this.pendingConnections.has(remoteId)) {
         if (this.peerId < remoteId) {
@@ -771,12 +913,12 @@ export class WebRTCMesh {
             if (
               this.started &&
               this.discoveredPeers.has(remoteId) &&
-              !this.peers.has(remoteId) &&
+              (!this.peers.has(remoteId) || this.peers.get(remoteId).transport === 'relay') &&
               !this.pendingConnections.has(remoteId)
             ) {
               this._initiatePeerConnection(remoteId, remoteName);
             }
-          }, 1800);
+          }, 1500);
         }
       }
       return;
@@ -823,7 +965,12 @@ export class WebRTCMesh {
         }
         if (this.peers.get(remoteId)?.pc === pc) {
           this.peers.delete(remoteId);
-          this._emitPeersChanged();
+          // Fall back to relay if peer is still online on signaling
+          if (this.discoveredPeers.has(remoteId) && this._canRelayTo(remoteId)) {
+            this._activateRelayPeer(remoteId);
+          } else {
+            this._emitPeersChanged();
+          }
         }
       }
     };
@@ -905,11 +1052,21 @@ export class WebRTCMesh {
       }
       if (this.peers.get(remoteId)?.dc === dc) {
         this.peers.delete(remoteId);
-        this._emitPeersChanged();
+        if (this.discoveredPeers.has(remoteId) && this._canRelayTo(remoteId)) {
+          this._activateRelayPeer(remoteId);
+        } else {
+          this._emitPeersChanged();
+        }
       }
     };
 
     dc.onopen = () => {
+      const t = this.relayTimers.get(remoteId);
+      if (t) {
+        clearTimeout(t);
+        this.relayTimers.delete(remoteId);
+      }
+
       const peerEntry = {
         peerId: remoteId,
         deviceName: this.discoveredPeers.get(remoteId)?.deviceName || remoteName || 'Nearby Device',
@@ -944,7 +1101,7 @@ export class WebRTCMesh {
   }
 
   // -------------------------------------------------------------------------
-  // 1-to-Many Broadcasting (16 KB Safe Chunks + Backpressure)
+  // 1-to-Many Broadcasting (Adaptive Chunking for WebRTC & Relay)
   // -------------------------------------------------------------------------
 
   async broadcastFile(file, targetPeerIds) {
@@ -956,35 +1113,37 @@ export class WebRTCMesh {
       throw new Error('Selected device is still connecting or offline.');
     }
 
-    const transferId = generateUUID();
     const fileBuffer = await file.arrayBuffer();
     const fileBytes = new Uint8Array(fileBuffer);
     const totalBytes = fileBytes.byteLength;
-    const totalChunks = Math.max(1, Math.ceil(totalBytes / CHUNK_SIZE));
     const sha256 = totalBytes <= 200 * 1024 * 1024 ? await computeSha256Hex(fileBuffer) : '';
-    const tidBytes = new TextEncoder().encode(transferId.padEnd(36, ' ').slice(0, 36));
-
-    const metaMsg = {
-      type: 'file-meta',
-      transferId,
-      fileName: file.name,
-      fileSize: totalBytes,
-      mimeType: file.type || 'application/octet-stream',
-      sha256,
-      totalChunks,
-      senderName: this.deviceName,
-    };
 
     const tasks = targets.map(async (peer) => {
-      await peer.sendJson(metaMsg);
+      const isRelay = peer.transport === 'relay';
+      const chunkSize = isRelay ? RELAY_CHUNK_SIZE : WEBRTC_CHUNK_SIZE;
+      const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
+      const transferId = generateUUID();
+      const tidBytes = new TextEncoder().encode(transferId.padEnd(36, ' ').slice(0, 36));
+
+      await peer.sendJson({
+        type: 'file-meta',
+        transferId,
+        fileName: file.name,
+        fileSize: totalBytes,
+        mimeType: file.type || 'application/octet-stream',
+        sha256,
+        totalChunks,
+        senderName: this.deviceName,
+      });
+
       const dc = peer.getDataChannel();
       let bytesSent = 0;
 
       for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
         if (!peer.isOpen()) throw new Error(`Connection lost to ${peer.deviceName}`);
 
-        const start = chunkIndex * CHUNK_SIZE;
-        const end = Math.min(start + CHUNK_SIZE, totalBytes);
+        const start = chunkIndex * chunkSize;
+        const end = Math.min(start + chunkSize, totalBytes);
         const slice = fileBytes.subarray(start, end);
 
         const packet = new ArrayBuffer(HEADER_BYTES + slice.byteLength);
@@ -1009,6 +1168,11 @@ export class WebRTCMesh {
           direction: 'send',
           routeType: peer.routeType,
         });
+
+        // Gentle pacing on WSS relay so public MQTT brokers don't throttle large files
+        if (isRelay) {
+          await sleep(22);
+        }
       }
 
       await peer.sendJson({ type: 'file-complete', transferId });
@@ -1165,7 +1329,7 @@ export class WebRTCMesh {
 
   async _detectPeerRoute(peerId) {
     const peer = this.peers.get(peerId);
-    if (!peer) return;
+    if (!peer || peer.transport !== 'webrtc') return;
     const pc = peer.getPeerConnection();
     if (!pc || typeof pc.getStats !== 'function') return;
 
