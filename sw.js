@@ -1,4 +1,4 @@
-const CACHE_NAME = 'radarshare-shell-v4';
+const CACHE_NAME = 'radarshare-shell-v5';
 
 const APP_SHELL_URLS = [
   './',

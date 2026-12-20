@@ -1,11 +1,24 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#09090b" />
+  <meta id="meta-theme-color" name="theme-color" content="#f5f7fb" />
   <meta name="description" content="RadarShare — Instant local file sharing and lossless preview." />
   <title>RadarShare</title>
+
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('radarshare.theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var theme = saved === 'dark' || saved === 'light' ? saved : (prefersDark ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', theme);
+        var meta = document.getElementById('meta-theme-color');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#0b0f17' : '#f5f7fb');
+      } catch (e) {}
+    })();
+  </script>
 
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
@@ -22,7 +35,7 @@
     </div>
   </div>
 
-  <!-- Minimal Top Header -->
+  <!-- Clean Top Header -->
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-left">
@@ -42,19 +55,37 @@
       </div>
 
       <div class="topbar-right">
-        <label for="device-name-input" class="sr-only">Your Device Name</label>
-        <input
-          id="device-name-input"
-          class="input input-device"
-          type="text"
-          maxlength="28"
-          placeholder="Your device name"
-          title="Click to rename this device"
-          autocomplete="off"
-        />
+        <div class="device-pill" title="Click to rename this device">
+          <span class="device-pill-label">You:</span>
+          <label for="device-name-input" class="sr-only">Your Device Name</label>
+          <input
+            id="device-name-input"
+            class="input-inline"
+            type="text"
+            maxlength="28"
+            placeholder="Your device"
+            autocomplete="off"
+          />
+        </div>
 
         <button id="pair-qr-btn" class="btn btn-secondary btn-sm" type="button">
-          Open on Phone
+          Connect Phone
+        </button>
+
+        <button
+          id="theme-toggle-btn"
+          class="btn btn-secondary btn-icon-sm"
+          type="button"
+          aria-label="Toggle light and dark theme"
+          title="Switch Light / Dark mode"
+        >
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
         </button>
 
         <div id="connection-status-pill" class="status-badge status-connecting" role="status" aria-live="polite">
@@ -69,88 +100,156 @@
   <main class="workspace">
     <!-- NEARBY TRANSFER PANEL -->
     <section id="panel-radar" class="panel active" aria-labelledby="tab-radar">
+      <!-- Ultra-Simple 3-Step Strip -->
+      <div class="steps-strip" aria-label="How to use RadarShare">
+        <div class="step-item">
+          <span class="step-num">1</span>
+          <span>Open RadarShare on both devices</span>
+        </div>
+        <span class="step-sep" aria-hidden="true">→</span>
+        <div class="step-item">
+          <span class="step-num">2</span>
+          <span>Join the same Room (or scan QR)</span>
+        </div>
+        <span class="step-sep" aria-hidden="true">→</span>
+        <div class="step-item">
+          <span class="step-num">3</span>
+          <span>Pick files &amp; click Send</span>
+        </div>
+      </div>
+
       <div class="grid-layout">
-        <!-- Left Column: Devices + Dropzone + Inbox + Transfers -->
+        <!-- Left Column: Dropzone + Queue + Inbox + Transfers -->
         <div class="col-main">
           <!-- File Picker / Dropzone -->
           <div id="drop-zone" class="dropzone" tabindex="0" role="button" aria-label="Choose or drop files to send">
             <input id="file-input" type="file" multiple hidden />
             <div class="dropzone-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                 <polyline points="17 8 12 3 7 8" />
                 <line x1="12" y1="3" x2="12" y2="15" />
               </svg>
             </div>
             <div class="dropzone-text">
-              <strong>Choose files or drop them here</strong>
-              <span>Sent directly in full original quality — no compression</span>
+              <strong>Choose files or drag &amp; drop here</strong>
+              <span>Sent directly in full original quality — zero cloud, zero compression</span>
             </div>
+            <span class="btn btn-secondary btn-sm dropzone-cta">Browse Files</span>
           </div>
 
           <!-- Queued File Action Bar -->
-          <div id="queued-file-bar" class="card queued-bar" hidden>
-            <div class="queued-meta">
-              <span class="tag tag-ready">Selected</span>
-              <span id="queued-file-info" class="queued-name">No file selected</span>
+          <div id="queued-file-bar" class="card queued-card" hidden>
+            <div class="queued-header">
+              <div class="queued-meta">
+                <span class="tag tag-ready">Ready to Send</span>
+                <span id="queued-file-info" class="queued-name">No file selected</span>
+              </div>
+              <div class="queued-actions">
+                <button id="add-more-files-btn" class="btn btn-ghost btn-sm" type="button">+ Add</button>
+                <button id="clear-file-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+                <button id="broadcast-btn" class="btn btn-primary btn-sm" type="button">Send</button>
+              </div>
             </div>
-            <div class="queued-actions">
-              <button id="clear-file-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
-              <button id="broadcast-btn" class="btn btn-primary btn-sm" type="button">Send</button>
-            </div>
+            <div id="queued-file-list" class="queued-file-list"></div>
           </div>
 
-          <!-- Received Files Inbox (Clean Preview & Save buttons) -->
+          <!-- Received Files Inbox -->
           <section id="received-section" class="card" aria-label="Received Files" hidden>
             <div class="card-header">
-              <h2>Received Files</h2>
-              <button id="received-clear-btn" class="btn btn-ghost btn-xs" type="button">Clear</button>
+              <div class="header-title-row">
+                <h2>Received Files</h2>
+                <span id="received-count" class="count-pill">0</span>
+              </div>
+              <div class="header-actions">
+                <button id="received-save-all-btn" class="btn btn-secondary btn-xs" type="button" hidden>Save All</button>
+                <button id="received-clear-btn" class="btn btn-ghost btn-xs" type="button">Clear</button>
+              </div>
             </div>
             <div id="received-list" class="received-list"></div>
           </section>
 
-          <!-- Live Transfer Telemetry (Shown when transfers are active or completed) -->
+          <!-- Live Transfer Telemetry -->
           <section id="telemetry-section" class="card" aria-label="Transfers" hidden>
             <div class="card-header">
               <h2>Transfers</h2>
-              <div id="telemetry-summary" class="telemetry-summary">Idle</div>
+              <div class="header-actions">
+                <button id="telemetry-clear-btn" class="btn btn-ghost btn-xs" type="button">Clear Done</button>
+              </div>
             </div>
+            <div id="telemetry-summary" class="telemetry-summary"></div>
             <div id="telemetry-grid" class="telemetry-grid"></div>
           </section>
         </div>
 
-        <!-- Right Column: Nearby Devices -->
-        <aside class="card col-side" aria-label="Devices">
+        <!-- Right Column: Nearby Devices & Room -->
+        <aside class="card col-side" aria-label="Nearby Devices">
           <div class="card-header">
             <div class="header-title-row">
-              <h2>Devices</h2>
+              <h2>Nearby Devices</h2>
               <span id="peer-count" class="count-pill">0</span>
             </div>
             <button id="select-all-peers-btn" class="btn btn-ghost btn-xs" type="button" hidden>Select All</button>
           </div>
 
+          <!-- Clear Room Bar -->
+          <div class="room-box">
+            <div class="room-box-top">
+              <div class="room-info">
+                <span class="room-label">Active Room</span>
+                <code id="empty-room-label" class="room-code">NEARBY</code>
+              </div>
+              <div class="room-quick-btns">
+                <button id="copy-room-link-btn" class="btn btn-ghost btn-xs" type="button" title="Copy room link">Copy</button>
+                <button id="empty-qr-btn" class="btn btn-secondary btn-xs" type="button" title="Show QR code">QR</button>
+              </div>
+            </div>
+            <div class="room-edit-row">
+              <label for="inline-room-input" class="sr-only">Room code</label>
+              <input
+                id="inline-room-input"
+                class="input input-sm input-mono"
+                type="text"
+                maxlength="24"
+                placeholder="Custom room…"
+                autocomplete="off"
+              />
+              <button id="inline-join-room-btn" class="btn btn-secondary btn-xs" type="button">Join</button>
+            </div>
+          </div>
+
           <div id="radar-empty-state" class="empty-state">
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="3" width="14" height="10" rx="2" />
+                <path d="M6 17h6" />
+                <path d="M9 13v4" />
+                <rect x="15" y="9" width="7" height="12" rx="1.5" />
+                <path d="M18.5 18.5h.01" />
+              </svg>
+            </div>
             <p class="empty-title">Waiting for another device…</p>
             <p class="empty-desc">
-              Open <strong>radarshare.vercel.app</strong> on your phone or another PC on the same Wi‑Fi or hotspot. Both pages must stay open.
+              Scan the QR code on your phone or open the copied link on another PC. Both pages stay open to transfer.
             </p>
             <div class="empty-actions">
-              <button id="empty-qr-btn" class="btn btn-secondary btn-sm" type="button">Scan QR on Phone</button>
-              <button id="copy-room-link-btn" class="btn btn-ghost btn-sm" type="button">Copy Link</button>
+              <button id="open-test-tab-btn" class="btn btn-ghost btn-xs" type="button">
+                Test in New Tab ↗
+              </button>
             </div>
           </div>
 
           <div id="radar-list" class="peer-list" role="list"></div>
 
           <div class="side-footer">
-            <span class="side-room-hint">Room: <code id="empty-room-label">NEARBY</code></span>
-            <button id="offline-sdp-btn" class="link-btn" type="button">No internet? Pair manually</button>
+            <span class="side-hint">Zero internet on hotspot?</span>
+            <button id="offline-sdp-btn" class="link-btn" type="button">Pair manually</button>
           </div>
         </aside>
       </div>
     </section>
 
-    <!-- OFFLINE QR BEAM PANEL (For air-gapped transfers without Wi-Fi/internet) -->
+    <!-- OFFLINE QR BEAM PANEL -->
     <section id="panel-optical" class="panel" aria-labelledby="tab-optical" hidden>
       <div class="card optical-card">
         <div class="card-header optical-header">
@@ -168,7 +267,7 @@
         <div id="optical-sender-view" class="optical-grid">
           <div class="optical-controls">
             <input id="optical-file-input" type="file" hidden />
-            <button id="optical-drop-btn" class="btn btn-secondary" type="button">Choose File</button>
+            <button id="optical-drop-btn" class="btn btn-secondary" type="button">Choose File to Beam</button>
             <div id="optical-file-info" class="muted-sub">No file selected</div>
 
             <div class="slider-row">
@@ -232,21 +331,21 @@
     <div class="modal-card pair-modal-card">
       <div class="modal-header">
         <div>
-          <h2 id="pair-modal-title">Open on Another Device</h2>
-          <p class="muted-sub">Scan this QR code with your phone camera or share the link.</p>
+          <h2 id="pair-modal-title">Connect Another Device</h2>
+          <p class="muted-sub">Scan this QR code with your phone camera or share the link below.</p>
         </div>
         <button id="pair-close-btn" class="btn btn-ghost btn-icon" type="button" aria-label="Close">&times;</button>
       </div>
       <div class="modal-body pair-body">
         <div class="pair-qr-wrap">
-          <canvas id="pair-qr-canvas" width="200" height="200"></canvas>
+          <canvas id="pair-qr-canvas" width="210" height="210"></canvas>
         </div>
         <div class="pair-link-row">
           <input id="pair-link-input" class="input input-full mono" type="text" readonly />
           <button id="pair-copy-btn" class="btn btn-primary btn-sm" type="button">Copy</button>
         </div>
         <div class="pair-room-edit">
-          <label for="room-code-input" class="muted-sub">Custom room code (optional):</label>
+          <label for="room-code-input" class="muted-sub">Custom room code:</label>
           <div class="room-control">
             <input id="room-code-input" class="input input-sm input-mono" type="text" maxlength="24" autocomplete="off" />
             <button id="join-room-btn" class="btn btn-secondary btn-sm" type="button">Switch</button>
@@ -262,12 +361,12 @@
       <div class="modal-header">
         <div>
           <h2 id="sdp-modal-title">Manual Offline Pairing</h2>
-          <p class="muted-sub">Use when your hotspot has zero mobile data or internet.</p>
+          <p class="muted-sub">Use when your Wi‑Fi or hotspot has zero internet access.</p>
         </div>
         <button id="sdp-close-btn" class="btn btn-ghost btn-icon" type="button" aria-label="Close">&times;</button>
       </div>
       <div class="modal-body sdp-body">
-        <div id="sdp-status-text" class="status-line">Ready.</div>
+        <div id="sdp-status-text" class="status-line">Ready. Follow steps 1 to 3 below.</div>
 
         <div class="sdp-step">
           <div class="sdp-step-head">
@@ -275,7 +374,9 @@
             <button id="sdp-create-offer-btn" class="btn btn-primary btn-xs" type="button">Create Offer</button>
           </div>
           <textarea id="sdp-offer-output" class="textarea" rows="3" readonly placeholder="Offer code will appear here…"></textarea>
-          <button id="sdp-copy-offer-btn" class="btn btn-secondary btn-xs" type="button">Copy Offer</button>
+          <div>
+            <button id="sdp-copy-offer-btn" class="btn btn-secondary btn-xs" type="button">Copy Offer</button>
+          </div>
         </div>
 
         <div class="sdp-step">

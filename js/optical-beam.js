@@ -233,12 +233,12 @@ export class OpticalBeam {
             this.stopSending();
         }
 
-        this.el.senderView?.classList.toggle('hidden', !isSend);
-        this.el.receiverView?.classList.toggle('hidden', isSend);
+        if (this.el.senderView) this.el.senderView.hidden = !isSend;
+        if (this.el.receiverView) this.el.receiverView.hidden = isSend;
         this.el.modeSendBtn?.classList.toggle('active', isSend);
         this.el.modeRecvBtn?.classList.toggle('active', !isSend);
-        this.el.modeSendBtn?.setAttribute('aria-pressed', String(isSend));
-        this.el.modeRecvBtn?.setAttribute('aria-pressed', String(!isSend));
+        this.el.modeSendBtn?.setAttribute('aria-selected', String(isSend));
+        this.el.modeRecvBtn?.setAttribute('aria-selected', String(!isSend));
     }
 
     async setSenderFile(file) {
@@ -676,8 +676,7 @@ export class OpticalBeam {
 
         for (let i = 0; i < total; i++) {
             const tile = document.createElement('div');
-            tile.className = 'w-3 h-3 rounded-sm bg-slate-800 border border-slate-700 transition-colors';
-            tile.style.backgroundColor = '#1e293b';
+            tile.className = 'optical-packet-tile';
             tile.dataset.packetIndex = String(i);
             tile.dataset.captured = 'false';
             tile.title = `Packet ${i + 1} / ${total}`;
@@ -691,8 +690,7 @@ export class OpticalBeam {
     _markGridTileCaptured(idx) {
         const tile = this._gridTiles[idx];
         if (!tile) return;
-        tile.className = 'w-3 h-3 rounded-sm bg-emerald-500 border border-emerald-400 transition-colors';
-        tile.style.backgroundColor = '#10b981';
+        tile.classList.add('captured');
         tile.dataset.captured = 'true';
     }
 

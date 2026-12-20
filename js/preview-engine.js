@@ -103,9 +103,9 @@ function injectDefaultStyles() {
       gap: 0.375rem;
     }
     .pe-zoom-btn {
-      background: rgba(255, 255, 255, 0.08);
-      color: inherit;
-      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: var(--surface-2, #18181b);
+      color: var(--text, #fafafa);
+      border: 1px solid var(--border, #27272a);
       border-radius: 6px;
       padding: 0.25rem 0.6rem;
       font-size: 0.8125rem;
@@ -114,15 +114,15 @@ function injectDefaultStyles() {
       transition: background 0.15s ease, border-color 0.15s ease;
     }
     .pe-zoom-btn:hover {
-      background: rgba(255, 255, 255, 0.16);
-      border-color: rgba(255, 255, 255, 0.32);
+      background: var(--surface-hover, #27272a);
+      border-color: var(--border-strong, #3f3f46);
     }
     .pe-zoom-label {
       min-width: 3.25rem;
       text-align: center;
       font-size: 0.8125rem;
       font-variant-numeric: tabular-nums;
-      opacity: 0.85;
+      color: var(--text-secondary, #a1a1aa);
     }
     .pe-image-viewport {
       width: 100%;
@@ -142,8 +142,8 @@ function injectDefaultStyles() {
       transform-origin: center center;
       will-change: transform;
       cursor: grab;
-      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
-      border-radius: 4px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+      border-radius: 6px;
     }
     .pe-image.is-dragging {
       cursor: grabbing;
@@ -162,13 +162,13 @@ function injectDefaultStyles() {
     .pe-pdf-page {
       display: block;
       background: #ffffff;
-      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45);
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.2);
       border-radius: 4px;
       max-width: none;
     }
     .pe-pdf-status {
       font-size: 0.875rem;
-      opacity: 0.75;
+      color: var(--text-secondary, #a1a1aa);
       padding: 0.5rem 0;
     }
     .pe-pdf-fallback {
@@ -183,7 +183,7 @@ function injectDefaultStyles() {
       max-width: 100%;
       max-height: 100%;
       border-radius: 8px;
-      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.3);
       background: #000;
       outline: none;
     }
@@ -191,29 +191,29 @@ function injectDefaultStyles() {
     .pe-binary-card {
       width: min(460px, 92%);
       padding: 1.75rem;
-      border-radius: 16px;
-      background: rgba(20, 26, 36, 0.9);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      border-radius: 14px;
+      background: var(--surface, #111113);
+      border: 1px solid var(--border, #27272a);
+      box-shadow: var(--shadow-lg, 0 16px 40px rgba(0, 0, 0, 0.25));
       display: flex;
       flex-direction: column;
       align-items: center;
       text-align: center;
       gap: 0.9rem;
-      color: #f1f5f9;
+      color: var(--text, #fafafa);
     }
     .pe-card-icon {
       width: 56px;
       height: 56px;
       border-radius: 14px;
-      background: rgba(56, 189, 248, 0.14);
-      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: var(--accent-soft, rgba(37, 99, 235, 0.12));
+      border: 1px solid var(--accent-border, rgba(37, 99, 235, 0.28));
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 1.5rem;
+      font-size: 1.4rem;
       font-weight: 700;
-      color: #38bdf8;
+      color: var(--accent, #2563eb);
       letter-spacing: 0.04em;
     }
     .pe-card-title {
@@ -224,7 +224,7 @@ function injectDefaultStyles() {
     }
     .pe-card-meta {
       font-size: 0.8125rem;
-      color: rgba(241, 245, 249, 0.72);
+      color: var(--text-secondary, #a1a1aa);
       display: flex;
       flex-direction: column;
       gap: 0.25rem;
@@ -239,15 +239,15 @@ function injectDefaultStyles() {
       gap: 0.35rem;
       padding: 0.25rem 0.65rem;
       border-radius: 999px;
-      background: rgba(16, 185, 129, 0.14);
-      border: 1px solid rgba(16, 185, 129, 0.35);
-      color: #34d399;
+      background: var(--green-soft, rgba(22, 163, 74, 0.12));
+      border: 1px solid var(--green-border, rgba(22, 163, 74, 0.32));
+      color: var(--green, #16a34a);
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 0.75rem;
     }
     .pe-card-prompt {
       font-size: 0.875rem;
-      color: rgba(241, 245, 249, 0.85);
+      color: var(--text-secondary, #a1a1aa);
       margin: 0.25rem 0 0;
     }
     .pe-card-save-btn {
@@ -255,22 +255,22 @@ function injectDefaultStyles() {
       padding: 0.55rem 1.2rem;
       border-radius: 8px;
       border: none;
-      background: #38bdf8;
-      color: #082f49;
-      font-weight: 700;
+      background: var(--accent, #2563eb);
+      color: var(--accent-text, #ffffff);
+      font-weight: 600;
       font-size: 0.875rem;
       cursor: pointer;
     }
     .pe-card-save-btn:hover {
-      background: #7dd3fc;
+      opacity: 0.92;
     }
     .pe-code-wrap {
       width: 100%;
       height: 100%;
       display: flex;
       flex-direction: column;
-      background: #0d1117;
-      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: var(--surface, #111113);
+      border: 1px solid var(--border, #27272a);
       border-radius: 10px;
       overflow: hidden;
       text-align: left;
@@ -280,10 +280,10 @@ function injectDefaultStyles() {
       justify-content: space-between;
       align-items: center;
       padding: 0.5rem 0.9rem;
-      background: rgba(255, 255, 255, 0.04);
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      background: var(--surface-2, #18181b);
+      border-bottom: 1px solid var(--border, #27272a);
       font-size: 0.75rem;
-      color: rgba(241, 245, 249, 0.7);
+      color: var(--text-secondary, #a1a1aa);
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
     .pe-code-pre {
@@ -294,7 +294,7 @@ function injectDefaultStyles() {
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 0.84rem;
       line-height: 1.55;
-      color: #e6edf3;
+      color: var(--text, #fafafa);
       tab-size: 2;
       white-space: pre-wrap;
       word-break: break-word;
@@ -303,7 +303,7 @@ function injectDefaultStyles() {
       display: inline-flex;
       align-items: center;
       gap: 0.3rem;
-      color: #34d399;
+      color: var(--green, #16a34a);
       font-weight: 600;
     }
   `;

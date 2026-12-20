@@ -137,54 +137,54 @@ function ensureStylesInjected() {
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 12px 16px;
-      border-radius: 12px;
-      background: rgba(15, 23, 42, 0.85);
-      border: 1px solid rgba(148, 163, 184, 0.18);
-      color: #e2e8f0;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: var(--surface-2, #18181b);
+      border: 1px solid var(--border, #27272a);
+      color: var(--text, #fafafa);
       font-variant-numeric: tabular-nums;
     }
     .telemetry-summary-metrics {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 20px;
+      gap: 16px;
     }
     .telemetry-summary-item {
       display: flex;
       flex-direction: column;
-      gap: 2px;
+      gap: 1px;
     }
     .telemetry-summary-label {
-      font-size: 11px;
+      font-size: 10.5px;
       text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: #94a3b8;
+      letter-spacing: 0.05em;
+      color: var(--text-muted, #71717a);
     }
     .telemetry-summary-value {
-      font-size: 15px;
+      font-size: 13px;
       font-weight: 600;
-      color: #f8fafc;
+      color: var(--text, #fafafa);
     }
     .telemetry-card {
       display: flex;
       flex-direction: column;
       gap: 10px;
-      padding: 14px 16px;
-      border-radius: 12px;
-      background: rgba(15, 23, 42, 0.78);
-      border: 1px solid rgba(148, 163, 184, 0.18);
-      color: #e2e8f0;
+      padding: 13px 15px;
+      border-radius: 10px;
+      background: var(--surface-2, #18181b);
+      border: 1px solid var(--border, #27272a);
+      color: var(--text, #fafafa);
       font-variant-numeric: tabular-nums;
       transition: border-color 0.2s ease, background-color 0.2s ease;
     }
     .telemetry-card--completed {
-      border-color: rgba(16, 185, 129, 0.35);
-      background: rgba(6, 78, 59, 0.16);
+      border-color: var(--green-border, rgba(22, 163, 74, 0.35));
+      background: var(--green-soft, rgba(22, 163, 74, 0.08));
     }
     .telemetry-card--error {
-      border-color: rgba(244, 63, 94, 0.45);
-      background: rgba(136, 19, 55, 0.18);
+      border-color: var(--red-border, rgba(239, 68, 68, 0.4));
+      background: var(--red-soft, rgba(239, 68, 68, 0.08));
     }
     .telemetry-card-header {
       display: flex;
@@ -201,14 +201,14 @@ function ensureStylesInjected() {
     }
     .telemetry-peer-name {
       font-weight: 600;
-      font-size: 14px;
-      color: #f8fafc;
+      font-size: 13.5px;
+      color: var(--text, #fafafa);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
     .telemetry-direction-badge {
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 600;
       padding: 2px 8px;
       border-radius: 9999px;
@@ -216,37 +216,37 @@ function ensureStylesInjected() {
       letter-spacing: 0.04em;
     }
     .telemetry-direction--send {
-      background: rgba(56, 189, 248, 0.16);
-      color: #7dd3fc;
-      border: 1px solid rgba(56, 189, 248, 0.32);
+      background: var(--accent-soft, rgba(37, 99, 235, 0.12));
+      color: var(--accent, #2563eb);
+      border: 1px solid var(--accent-border, rgba(37, 99, 235, 0.28));
     }
     .telemetry-direction--receive {
-      background: rgba(167, 139, 250, 0.16);
-      color: #c4b5fd;
-      border: 1px solid rgba(167, 139, 250, 0.32);
+      background: var(--green-soft, rgba(22, 163, 74, 0.12));
+      color: var(--green, #16a34a);
+      border: 1px solid var(--green-border, rgba(22, 163, 74, 0.3));
     }
     .telemetry-pill {
       font-size: 10px;
       font-weight: 700;
-      letter-spacing: 0.05em;
-      padding: 3px 9px;
+      letter-spacing: 0.04em;
+      padding: 2px 8px;
       border-radius: 9999px;
       white-space: nowrap;
     }
     .telemetry-pill--lan {
-      background: rgba(16, 185, 129, 0.18);
-      color: #34d399;
-      border: 1px solid rgba(16, 185, 129, 0.45);
+      background: var(--green-soft, rgba(22, 163, 74, 0.12));
+      color: var(--green, #16a34a);
+      border: 1px solid var(--green-border, rgba(22, 163, 74, 0.32));
     }
     .telemetry-pill--wan {
-      background: rgba(245, 158, 11, 0.18);
-      color: #fbbf24;
-      border: 1px solid rgba(245, 158, 11, 0.42);
+      background: var(--amber-soft, rgba(217, 119, 6, 0.12));
+      color: var(--amber, #d97706);
+      border: 1px solid var(--amber-border, rgba(217, 119, 6, 0.32));
     }
     .telemetry-pill--unknown {
-      background: rgba(100, 116, 139, 0.22);
-      color: #cbd5e1;
-      border: 1px solid rgba(148, 163, 184, 0.35);
+      background: var(--surface, #111113);
+      color: var(--text-secondary, #a1a1aa);
+      border: 1px solid var(--border, #27272a);
     }
     .telemetry-file-info {
       display: flex;
@@ -256,34 +256,34 @@ function ensureStylesInjected() {
     .telemetry-file-name {
       font-size: 13px;
       font-weight: 500;
-      color: #cbd5e1;
+      color: var(--text, #fafafa);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
     .telemetry-file-size {
-      font-size: 11px;
-      color: #94a3b8;
+      font-size: 11.5px;
+      color: var(--text-secondary, #a1a1aa);
     }
     .telemetry-progress-track {
       width: 100%;
-      height: 8px;
+      height: 7px;
       border-radius: 9999px;
-      background: rgba(30, 41, 59, 0.9);
+      background: var(--border, #27272a);
       overflow: hidden;
     }
     .telemetry-progress-fill {
       height: 100%;
       width: 0%;
       border-radius: 9999px;
-      background: linear-gradient(90deg, #0ea5e9, #10b981);
+      background: linear-gradient(90deg, var(--accent, #2563eb), var(--green, #16a34a));
       transition: width 120ms linear;
     }
     .telemetry-card--completed .telemetry-progress-fill {
-      background: #10b981;
+      background: var(--green, #16a34a);
     }
     .telemetry-card--error .telemetry-progress-fill {
-      background: #f43f5e;
+      background: var(--red, #ef4444);
     }
     .telemetry-stats-row {
       display: flex;
@@ -291,7 +291,7 @@ function ensureStylesInjected() {
       justify-content: space-between;
       gap: 8px;
       font-size: 12px;
-      color: #cbd5e1;
+      color: var(--text-secondary, #a1a1aa);
       flex-wrap: wrap;
     }
     .telemetry-speed-eta {
@@ -299,14 +299,14 @@ function ensureStylesInjected() {
       align-items: center;
       gap: 10px;
       font-weight: 600;
-      color: #f8fafc;
+      color: var(--text, #fafafa);
     }
     .telemetry-eta {
       font-weight: 400;
-      color: #94a3b8;
+      color: var(--text-secondary, #a1a1aa);
     }
     .telemetry-error-text {
-      color: #fda4af;
+      color: var(--red, #ef4444);
       font-weight: 500;
     }
   `;

@@ -3,18 +3,22 @@
  * Pure ES6+, zero external runtime dependencies.
  * Discovery & Signaling:
  *  - BroadcastChannel (0ms same-device tabs)
- *  - WSS MQTT (broker.emqx.io:8084/mqtt) + HTTPS SSE/POST (ntfy.sh) in parallel
- *  - Auto network-IP room matching via api.ipify.org so Phone + Hotspot PC find each other automatically
+ *  - Multi-broker WSS MQTT (EMQX + HiveMQ fallback) + HTTPS SSE/POST (ntfy.sh)
+ *  - Auto IPv4 network room matching via api4.ipify.org so Phone + Hotspot PC match automatically
  */
 
-const CHUNK_SIZE = 65536; // 64 KB
+const CHUNK_SIZE = 16384; // 16 KB — universally safe across Chrome, Edge, Firefox, Safari, iOS/Android SCTP
 const HIGH_WATER_MARK = 262144; // 256 KB
 const HEADER_BYTES = 40; // 36-byte ASCII transferId + 4-byte uint32 chunkIndex
-const MQTT_BROKER = 'wss://broker.emqx.io:8084/mqtt';
+const MQTT_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+];
 const NTFY_BASE = 'https://ntfy.sh';
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
@@ -38,29 +42,37 @@ export function detectDeviceName() {
  * (so a Phone and a PC tethered to its hotspot match automatically without typing).
  */
 export async function detectAutoRoomCode() {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1800);
-    const res = await fetch('https://api.ipify.org?format=json', {
-      signal: controller.signal,
-      cache: 'no-store',
-    });
-    clearTimeout(timer);
-    if (!res.ok) return 'NEARBY';
-    const data = await res.json();
-    const ip = String(data?.ip || '').trim();
-    if (!ip) return 'NEARBY';
+  const endpoints = [
+    'https://api4.ipify.org?format=json',
+    'https://api.ipify.org?format=json',
+  ];
 
-    // FNV-1a 32-bit hash -> compact 6-char uppercase code
-    let h = 0x811c9dc5;
-    for (let i = 0; i < ip.length; i++) {
-      h ^= ip.charCodeAt(i);
-      h = Math.imul(h, 0x01000193);
+  for (const endpoint of endpoints) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2500);
+      const res = await fetch(endpoint, {
+        signal: controller.signal,
+        cache: 'no-store',
+      });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const data = await res.json();
+      const ip = String(data?.ip || '').trim();
+      if (!ip) continue;
+
+      // FNV-1a 32-bit hash -> compact 6-char uppercase code
+      let h = 0x811c9dc5;
+      for (let i = 0; i < ip.length; i++) {
+        h ^= ip.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+      }
+      return `NET-${(h >>> 0).toString(36).toUpperCase().padStart(6, '0').slice(0, 6)}`;
+    } catch {
+      // Try next endpoint
     }
-    return `NET-${(h >>> 0).toString(36).toUpperCase().padStart(6, '0').slice(0, 6)}`;
-  } catch {
-    return 'NEARBY';
   }
+  return 'NEARBY';
 }
 
 function generateUUID() {
@@ -188,7 +200,8 @@ class MiniMqttClient {
   subscribe(topic) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const topicBytes = new TextEncoder().encode(topic);
-    const pid = this.packetId++;
+    const pid = this.packetId;
+    this.packetId = (this.packetId % 65535) + 1;
     const remLen = 2 + 2 + topicBytes.length + 1;
     const pkt = this._buildHeader(0x82, remLen);
     const body = new Uint8Array(remLen);
@@ -332,15 +345,16 @@ export class WebRTCMesh {
     this.onStatusChange = onStatusChange || (() => {});
     this.onPeerRouteInfo = onPeerRouteInfo || (() => {});
 
-    this.discoveredPeers = new Map(); // remoteId -> { peerId, deviceName, lastSeen }
+    this.discoveredPeers = new Map(); // remoteId -> { peerId, deviceName, lastSeen, via, autoRetried }
     this.peers = new Map(); // remoteId -> open peerEntry
-    this.pendingConnections = new Map(); // remoteId -> { pc, dc, polite, makingOffer, iceQueue }
+    this.pendingConnections = new Map(); // remoteId -> { pc, dc, polite, makingOffer, iceQueue, createdAt }
     this.incomingTransfers = new Map();
     this.pendingDirectOffers = [];
     this.seenMsgIds = new Set();
 
     this.bc = null;
     this.mqtt = null;
+    this.mqttBrokerIdx = 0;
     this.ntfySource = null;
     this.lastNtfyPresenceAt = 0;
     this.presenceTimer = null;
@@ -431,6 +445,7 @@ export class WebRTCMesh {
 
   _startRoomTransports() {
     const epoch = ++this.roomEpoch;
+    this.mqttBrokerIdx = 0;
     this._startBroadcastChannel();
     this._startMqttDiscovery(epoch);
     this._startNtfyDiscovery(epoch);
@@ -445,13 +460,24 @@ export class WebRTCMesh {
       const now = Date.now();
       let changed = false;
       for (const [id, disc] of this.discoveredPeers.entries()) {
-        if (!this.peers.has(id) && now - disc.lastSeen > 18000) {
-          this.discoveredPeers.delete(id);
-          changed = true;
+        if (!this.peers.has(id)) {
+          // Auto-retry once if stuck in connecting for > 8s
+          const pending = this.pendingConnections.get(id);
+          if (pending && !disc.autoRetried && now - pending.createdAt > 8000) {
+            disc.autoRetried = true;
+            this.retryPeerConnection(id);
+          } else if (now - disc.lastSeen > 20000) {
+            this.discoveredPeers.delete(id);
+            if (pending) {
+              try { pending.pc.close(); } catch {}
+              this.pendingConnections.delete(id);
+            }
+            changed = true;
+          }
         }
       }
       if (changed) this._emitPeersChanged();
-    }, 5000);
+    }, 4000);
   }
 
   _cleanupRoomTransports() {
@@ -489,7 +515,7 @@ export class WebRTCMesh {
   }
 
   // -------------------------------------------------------------------------
-  // Dual Signaling (BroadcastChannel + EMQX WSS MQTT + ntfy.sh SSE/POST)
+  // Multi-Transport Signaling (BroadcastChannel + MQTT + ntfy.sh SSE/POST)
   // -------------------------------------------------------------------------
 
   _mqttTopic() {
@@ -516,9 +542,15 @@ export class WebRTCMesh {
     if (this.mqtt && this.mqtt.connected) {
       this.mqtt.publish(this._mqttTopic(), json);
     }
+
+    // Use ntfy.sh when MQTT is offline, OR when replying to a peer discovered via ntfy,
+    // OR on throttled presence heartbeats so MQTT-only and ntfy-only peers can always meet.
     if (this.ntfySource && this.ntfySource.readyState === EventSource.OPEN) {
-      // Only use ntfy HTTP POST when MQTT is not connected (avoid ntfy 60-req/5min rate limit)
-      if (!this.mqtt?.connected) {
+      const targetDisc = payload.to ? this.discoveredPeers.get(payload.to) : null;
+      const targetNeedsNtfy = targetDisc?.via === 'ntfy';
+      const mqttDown = !this.mqtt?.connected;
+
+      if (mqttDown || targetNeedsNtfy) {
         if (payload.kind === 'presence' && !payload.needReply && !payload.to) {
           const now = Date.now();
           if (now - this.lastNtfyPresenceAt < 15000) return;
@@ -528,6 +560,15 @@ export class WebRTCMesh {
           method: 'POST',
           body: json,
         }).catch(() => {});
+      } else if (payload.kind === 'presence' && payload.needReply) {
+        const now = Date.now();
+        if (now - this.lastNtfyPresenceAt >= 15000) {
+          this.lastNtfyPresenceAt = now;
+          fetch(`${NTFY_BASE}/${this._ntfyTopic()}`, {
+            method: 'POST',
+            body: json,
+          }).catch(() => {});
+        }
       }
     }
   }
@@ -541,7 +582,7 @@ export class WebRTCMesh {
     try {
       this.bc = new BroadcastChannel(`radarshare-v3-${this.roomCode}`);
       this.bc.onmessage = (ev) => {
-        if (ev.data) this._handleSignalMessage(ev.data);
+        if (ev.data) this._handleSignalMessage(ev.data, 'bc');
       };
       this._announcePresence(true);
     } catch {}
@@ -550,28 +591,30 @@ export class WebRTCMesh {
   async _startMqttDiscovery(epoch) {
     if (epoch !== this.roomEpoch || !this.started) return;
 
+    const brokerUrl = MQTT_BROKERS[this.mqttBrokerIdx % MQTT_BROKERS.length];
     const client = new MiniMqttClient(
-      MQTT_BROKER,
+      brokerUrl,
       `rs_${this.peerId}_${Math.random().toString(36).slice(2, 6)}`,
       () => {
         if (epoch !== this.roomEpoch || this.mqtt !== client) return;
         client.subscribe(this._mqttTopic());
         this._announcePresence(true);
-        this._emitStatus('ready', 'Online');
+        this._emitStatus('ready', 'Ready');
       },
       (_topic, msgStr) => {
         if (epoch !== this.roomEpoch) return;
         try {
-          this._handleSignalMessage(JSON.parse(msgStr));
+          this._handleSignalMessage(JSON.parse(msgStr), 'mqtt');
         } catch {}
       },
       () => {
         if (epoch === this.roomEpoch && this.mqtt === client && this.started) {
+          this.mqttBrokerIdx = (this.mqttBrokerIdx + 1) % MQTT_BROKERS.length;
           setTimeout(() => {
             if (epoch === this.roomEpoch && this.started) {
               this._startMqttDiscovery(epoch);
             }
-          }, 3000);
+          }, 2500);
         }
       }
     );
@@ -581,6 +624,12 @@ export class WebRTCMesh {
     if (!ok && epoch === this.roomEpoch && this.mqtt === client) {
       client.close();
       this.mqtt = null;
+      this.mqttBrokerIdx = (this.mqttBrokerIdx + 1) % MQTT_BROKERS.length;
+      setTimeout(() => {
+        if (epoch === this.roomEpoch && this.started && !this.mqtt) {
+          this._startMqttDiscovery(epoch);
+        }
+      }, 2000);
     }
   }
 
@@ -595,7 +644,7 @@ export class WebRTCMesh {
           es.close();
           return;
         }
-        this._emitStatus('ready', 'Online');
+        this._emitStatus('ready', 'Ready');
         this._announcePresence(true);
       };
 
@@ -605,28 +654,27 @@ export class WebRTCMesh {
           const wrapper = JSON.parse(ev.data);
           if (wrapper?.event === 'message' && wrapper.message) {
             const payload = JSON.parse(wrapper.message);
-            this._handleSignalMessage(payload);
+            this._handleSignalMessage(payload, 'ntfy');
           }
         } catch {}
       };
 
       es.onerror = () => {
         if (epoch === this.roomEpoch && !this.mqtt?.connected) {
-          this._emitStatus('offline-ready', 'Offline • Pair Manually');
+          this._emitStatus('offline-ready', 'Offline Mode');
         }
       };
     } catch {}
   }
 
-  async _handleSignalMessage(msg) {
+  async _handleSignalMessage(msg, via = 'mqtt') {
     if (!msg || !msg.from || msg.from === this.peerId) return;
     if (msg.to && msg.to !== this.peerId) return;
-    if (msg.ts && Date.now() - msg.ts > 15000) return;
 
     if (msg.mid) {
       if (this.seenMsgIds.has(msg.mid)) return;
       this.seenMsgIds.add(msg.mid);
-      if (this.seenMsgIds.size > 500) {
+      if (this.seenMsgIds.size > 600) {
         const first = this.seenMsgIds.values().next().value;
         this.seenMsgIds.delete(first);
       }
@@ -657,6 +705,8 @@ export class WebRTCMesh {
       peerId: remoteId,
       deviceName: remoteName,
       lastSeen: Date.now(),
+      via: existingDisc?.via === 'bc' ? 'bc' : via,
+      autoRetried: existingDisc?.autoRetried || false,
     });
     if (isNewDisc || existingDisc.deviceName !== remoteName) {
       this._emitPeersChanged();
@@ -670,7 +720,6 @@ export class WebRTCMesh {
         if (this.peerId < remoteId) {
           this._initiatePeerConnection(remoteId, remoteName);
         } else {
-          // If the smaller peerId hasn't sent an offer within 3.5s, fall back and initiate
           setTimeout(() => {
             if (
               this.started &&
@@ -680,7 +729,7 @@ export class WebRTCMesh {
             ) {
               this._initiatePeerConnection(remoteId, remoteName);
             }
-          }, 3500);
+          }, 3000);
         }
       }
       return;
@@ -704,7 +753,14 @@ export class WebRTCMesh {
 
   _createPeerConnection(remoteId, remoteName, polite) {
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-    const state = { pc, dc: null, polite, makingOffer: false, iceQueue: [] };
+    const state = {
+      pc,
+      dc: null,
+      polite,
+      makingOffer: false,
+      iceQueue: [],
+      createdAt: Date.now(),
+    };
     this.pendingConnections.set(remoteId, state);
 
     pc.onicecandidate = (ev) => {
@@ -715,7 +771,9 @@ export class WebRTCMesh {
 
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        this.pendingConnections.delete(remoteId);
+        if (this.pendingConnections.get(remoteId)?.pc === pc) {
+          this.pendingConnections.delete(remoteId);
+        }
         if (this.peers.get(remoteId)?.pc === pc) {
           this.peers.delete(remoteId);
           this._emitPeersChanged();
@@ -734,6 +792,7 @@ export class WebRTCMesh {
     const state = this._createPeerConnection(remoteId, remoteName, false);
     const { pc } = state;
     const dc = pc.createDataChannel('radarshare', { ordered: true });
+    state.dc = dc;
     this._wireDataChannel(remoteId, remoteName, pc, dc, 'webrtc');
 
     try {
@@ -760,11 +819,15 @@ export class WebRTCMesh {
     try {
       const offerCollision =
         description.type === 'offer' && (state.makingOffer || pc.signalingState !== 'stable');
-      if (offerCollision && !state.polite) return;
+      if (offerCollision) {
+        if (!state.polite) return;
+        if (pc.signalingState !== 'stable') {
+          await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+        }
+      }
 
       await pc.setRemoteDescription(description);
 
-      // Flush any ICE candidates that arrived before remoteDescription was ready
       while (state.iceQueue.length > 0) {
         const cand = state.iceQueue.shift();
         try {
@@ -790,7 +853,9 @@ export class WebRTCMesh {
     dc.binaryType = 'arraybuffer';
 
     const cleanup = () => {
-      this.pendingConnections.delete(remoteId);
+      if (this.pendingConnections.get(remoteId)?.pc === pc) {
+        this.pendingConnections.delete(remoteId);
+      }
       if (this.peers.get(remoteId)?.dc === dc) {
         this.peers.delete(remoteId);
         this._emitPeersChanged();
@@ -832,7 +897,7 @@ export class WebRTCMesh {
   }
 
   // -------------------------------------------------------------------------
-  // 1-to-Many Broadcasting (64 KB Chunks + Backpressure)
+  // 1-to-Many Broadcasting (16 KB Safe Chunks + Backpressure)
   // -------------------------------------------------------------------------
 
   async broadcastFile(file, targetPeerIds) {
@@ -849,7 +914,7 @@ export class WebRTCMesh {
     const fileBytes = new Uint8Array(fileBuffer);
     const totalBytes = fileBytes.byteLength;
     const totalChunks = Math.max(1, Math.ceil(totalBytes / CHUNK_SIZE));
-    const sha256 = await computeSha256Hex(fileBuffer);
+    const sha256 = totalBytes <= 200 * 1024 * 1024 ? await computeSha256Hex(fileBuffer) : '';
     const tidBytes = new TextEncoder().encode(transferId.padEnd(36, ' ').slice(0, 36));
 
     const metaMsg = {
@@ -891,6 +956,7 @@ export class WebRTCMesh {
         this.onTransferProgress({
           transferId,
           peerId: peer.peerId,
+          fileName: file.name,
           bytesTransferred: bytesSent,
           totalBytes,
           direction: 'send',
@@ -959,6 +1025,7 @@ export class WebRTCMesh {
       this.onTransferProgress({
         transferId: msg.transferId,
         peerId,
+        fileName: msg.fileName,
         bytesTransferred: 0,
         totalBytes: msg.fileSize,
         direction: 'receive',
@@ -990,6 +1057,7 @@ export class WebRTCMesh {
     this.onTransferProgress({
       transferId,
       peerId,
+      fileName: transfer.fileName,
       bytesTransferred: Math.min(transfer.bytesReceived, transfer.fileSize),
       totalBytes: transfer.fileSize,
       direction: 'receive',
@@ -1003,7 +1071,10 @@ export class WebRTCMesh {
     this.incomingTransfers.delete(transferId);
 
     const blob = new Blob(transfer.chunks.filter(Boolean), { type: transfer.mimeType });
-    const actualSha256 = await computeSha256Hex(await blob.arrayBuffer());
+    const actualSha256 =
+      transfer.sha256 && transfer.fileSize <= 200 * 1024 * 1024
+        ? await computeSha256Hex(await blob.arrayBuffer())
+        : '';
     const verified = !transfer.sha256 || !actualSha256 || actualSha256 === transfer.sha256;
 
     this.onFileReceived({
@@ -1024,7 +1095,7 @@ export class WebRTCMesh {
       return Promise.resolve();
     }
     return new Promise((resolve) => {
-      try { dc.bufferedAmountLowThreshold = HIGH_WATER_MARK; } catch {}
+      try { dc.bufferedAmountLowThreshold = HIGH_WATER_MARK / 2; } catch {}
       let done = false;
       const finish = () => {
         if (done) return;
@@ -1123,6 +1194,7 @@ export class WebRTCMesh {
     const pending = this.pendingDirectOffers.pop();
     if (!pending) throw new Error('No pending Direct Offer found.');
 
+    if (parsed.name) pending.remoteName = parsed.name;
     const existing = this.peers.get(pending.directId);
     if (existing && parsed.name) existing.deviceName = parsed.name;
 
