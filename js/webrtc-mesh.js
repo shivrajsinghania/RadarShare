@@ -3,11 +3,12 @@
  * Pure ES6+, zero external runtime dependencies.
  * Discovery & Signaling:
  *  - BroadcastChannel (0ms same-device tabs)
- *  - Multi-broker WSS MQTT (EMQX + HiveMQ fallback) + HTTPS SSE/POST (ntfy.sh)
- *  - Auto IPv4 network room matching via api4.ipify.org so Phone + Hotspot PC match automatically
+ *  - Multi-broker WSS MQTT (EMQX + HiveMQ fallback) supporting multiple simultaneous rooms
+ *    (so both Same-Wi-Fi room AND Saved Personal Paired room work at the same time in < 500ms)
+ *  - HTTPS SSE/POST (ntfy.sh) fallback
  */
 
-const CHUNK_SIZE = 16384; // 16 KB — universally safe across Chrome, Edge, Firefox, Safari, iOS/Android SCTP
+const CHUNK_SIZE = 16384; // 16 KB — universally safe across Chrome, Edge, Firefox, Safari, iOS/Android
 const HIGH_WATER_MARK = 262144; // 256 KB
 const HEADER_BYTES = 40; // 36-byte ASCII transferId + 4-byte uint32 chunkIndex
 const MQTT_BROKERS = [
@@ -37,10 +38,6 @@ export function detectDeviceName() {
   return 'Web Device';
 }
 
-/**
- * Automatically derive a shared room code from the shared public IPv4 address
- * (so a Phone and a PC tethered to its hotspot match automatically without typing).
- */
 export async function detectAutoRoomCode() {
   const endpoints = [
     'https://api4.ipify.org?format=json',
@@ -50,7 +47,7 @@ export async function detectAutoRoomCode() {
   for (const endpoint of endpoints) {
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2500);
+      const timer = setTimeout(() => controller.abort(), 1600);
       const res = await fetch(endpoint, {
         signal: controller.signal,
         cache: 'no-store',
@@ -61,7 +58,6 @@ export async function detectAutoRoomCode() {
       const ip = String(data?.ip || '').trim();
       if (!ip) continue;
 
-      // FNV-1a 32-bit hash -> compact 6-char uppercase code
       let h = 0x811c9dc5;
       for (let i = 0; i < ip.length; i++) {
         h ^= ip.charCodeAt(i);
@@ -91,7 +87,7 @@ function generateUUID() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function sanitizeRoomSlug(roomCode) {
+export function sanitizeRoomSlug(roomCode) {
   return (
     String(roomCode || 'NEARBY')
       .trim()
@@ -168,7 +164,7 @@ class MiniMqttClient {
       const timeout = setTimeout(() => {
         this.close();
         done(false);
-      }, 4500);
+      }, 3500);
 
       try {
         this.ws = new WebSocket(this.url, 'mqtt');
@@ -329,6 +325,7 @@ export class WebRTCMesh {
   constructor({
     deviceName,
     roomCode,
+    extraRooms = [],
     onPeersChanged,
     onTransferProgress,
     onFileReceived,
@@ -337,6 +334,7 @@ export class WebRTCMesh {
   } = {}) {
     this.deviceName = deviceName || detectDeviceName();
     this.roomCode = sanitizeRoomSlug(roomCode || 'NEARBY');
+    this.extraRooms = new Set((extraRooms || []).map(sanitizeRoomSlug).filter((r) => r && r !== this.roomCode));
     this.peerId = `rs-${Math.random().toString(36).slice(2, 10)}`;
 
     this.onPeersChanged = onPeersChanged || (() => {});
@@ -345,14 +343,14 @@ export class WebRTCMesh {
     this.onStatusChange = onStatusChange || (() => {});
     this.onPeerRouteInfo = onPeerRouteInfo || (() => {});
 
-    this.discoveredPeers = new Map(); // remoteId -> { peerId, deviceName, lastSeen, via, autoRetried }
-    this.peers = new Map(); // remoteId -> open peerEntry
-    this.pendingConnections = new Map(); // remoteId -> { pc, dc, polite, makingOffer, iceQueue, createdAt }
+    this.discoveredPeers = new Map();
+    this.peers = new Map();
+    this.pendingConnections = new Map();
     this.incomingTransfers = new Map();
     this.pendingDirectOffers = [];
     this.seenMsgIds = new Set();
 
-    this.bc = null;
+    this.bcMap = new Map(); // room -> BroadcastChannel
     this.mqtt = null;
     this.mqttBrokerIdx = 0;
     this.ntfySource = null;
@@ -363,19 +361,46 @@ export class WebRTCMesh {
     this.roomEpoch = 0;
   }
 
+  _allRooms() {
+    const rooms = new Set([this.roomCode]);
+    for (const r of this.extraRooms) {
+      if (r) rooms.add(r);
+    }
+    return [...rooms];
+  }
+
   async start() {
     if (this.started) return this.peerId;
     this.started = true;
     this._emitStatus('connecting', 'Connecting…');
-
     this._startRoomTransports();
     return this.peerId;
   }
 
-  async setRoomCode(newRoomCode) {
+  /**
+   * Dynamically add a secondary room (e.g. auto Wi-Fi room after fast boot)
+   * without dropping existing connections!
+   */
+  addRoom(roomCode) {
+    const clean = sanitizeRoomSlug(roomCode);
+    if (!clean || clean === this.roomCode || this.extraRooms.has(clean)) return;
+    this.extraRooms.add(clean);
+    if (!this.started) return;
+
+    this._openBroadcastChannelFor(clean);
+    if (this.mqtt && this.mqtt.connected) {
+      this.mqtt.subscribe(this._mqttTopic(clean));
+      this._announcePresence(true, clean);
+    }
+  }
+
+  async setRoomCode(newRoomCode, keepExtras = false) {
     const clean = sanitizeRoomSlug(newRoomCode);
     if (clean === this.roomCode && this.started) return;
     this.roomCode = clean;
+    if (!keepExtras) {
+      this.extraRooms.delete(clean);
+    }
 
     this._cleanupRoomTransports();
     if (this.started) {
@@ -446,14 +471,16 @@ export class WebRTCMesh {
   _startRoomTransports() {
     const epoch = ++this.roomEpoch;
     this.mqttBrokerIdx = 0;
-    this._startBroadcastChannel();
+    for (const room of this._allRooms()) {
+      this._openBroadcastChannelFor(room);
+    }
     this._startMqttDiscovery(epoch);
     this._startNtfyDiscovery(epoch);
 
     clearInterval(this.presenceTimer);
     this.presenceTimer = setInterval(() => {
       this._announcePresence(false);
-    }, 4500);
+    }, 3500);
 
     clearInterval(this.pruneTimer);
     this.pruneTimer = setInterval(() => {
@@ -461,12 +488,11 @@ export class WebRTCMesh {
       let changed = false;
       for (const [id, disc] of this.discoveredPeers.entries()) {
         if (!this.peers.has(id)) {
-          // Auto-retry once if stuck in connecting for > 8s
           const pending = this.pendingConnections.get(id);
-          if (pending && !disc.autoRetried && now - pending.createdAt > 8000) {
+          if (pending && !disc.autoRetried && now - pending.createdAt > 7000) {
             disc.autoRetried = true;
             this.retryPeerConnection(id);
-          } else if (now - disc.lastSeen > 20000) {
+          } else if (now - disc.lastSeen > 18000) {
             this.discoveredPeers.delete(id);
             if (pending) {
               try { pending.pc.close(); } catch {}
@@ -477,7 +503,7 @@ export class WebRTCMesh {
         }
       }
       if (changed) this._emitPeersChanged();
-    }, 4000);
+    }, 3500);
   }
 
   _cleanupRoomTransports() {
@@ -487,10 +513,11 @@ export class WebRTCMesh {
     this.presenceTimer = null;
     this.pruneTimer = null;
 
-    if (this.bc) {
-      try { this.bc.close(); } catch {}
-      this.bc = null;
+    for (const bc of this.bcMap.values()) {
+      try { bc.close(); } catch {}
     }
+    this.bcMap.clear();
+
     if (this.mqtt) {
       this.mqtt.close();
       this.mqtt = null;
@@ -518,73 +545,83 @@ export class WebRTCMesh {
   // Multi-Transport Signaling (BroadcastChannel + MQTT + ntfy.sh SSE/POST)
   // -------------------------------------------------------------------------
 
-  _mqttTopic() {
-    return `radarshare/v3/${this.roomCode}/signal`;
+  _mqttTopic(room = this.roomCode) {
+    return `radarshare/v3/${room}/signal`;
   }
 
-  _ntfyTopic() {
-    return `rs_v3_${this.roomCode.replace(/[^A-Z0-9_-]/gi, '_')}`;
+  _ntfyTopic(room = this.roomCode) {
+    return `rs_v3_${room.replace(/[^A-Z0-9_-]/gi, '_')}`;
   }
 
-  _sendSignal(payload) {
-    const msg = {
-      ...payload,
-      ts: payload.ts || Date.now(),
-      mid: `${this.peerId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      from: this.peerId,
-      deviceName: this.deviceName,
-    };
-    const json = JSON.stringify(msg);
+  _sendSignal(payload, specificRoom = null) {
+    const targetDisc = payload.to ? this.discoveredPeers.get(payload.to) : null;
+    const rooms = specificRoom
+      ? [specificRoom]
+      : targetDisc?.room
+        ? [targetDisc.room]
+        : this._allRooms();
 
-    if (this.bc) {
-      try { this.bc.postMessage(msg); } catch {}
-    }
-    if (this.mqtt && this.mqtt.connected) {
-      this.mqtt.publish(this._mqttTopic(), json);
-    }
+    for (const room of rooms) {
+      const msg = {
+        ...payload,
+        room,
+        ts: payload.ts || Date.now(),
+        mid: `${this.peerId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        from: this.peerId,
+        deviceName: this.deviceName,
+      };
+      const json = JSON.stringify(msg);
 
-    // Use ntfy.sh when MQTT is offline, OR when replying to a peer discovered via ntfy,
-    // OR on throttled presence heartbeats so MQTT-only and ntfy-only peers can always meet.
-    if (this.ntfySource && this.ntfySource.readyState === EventSource.OPEN) {
-      const targetDisc = payload.to ? this.discoveredPeers.get(payload.to) : null;
-      const targetNeedsNtfy = targetDisc?.via === 'ntfy';
-      const mqttDown = !this.mqtt?.connected;
+      const bc = this.bcMap.get(room);
+      if (bc) {
+        try { bc.postMessage(msg); } catch {}
+      }
 
-      if (mqttDown || targetNeedsNtfy) {
-        if (payload.kind === 'presence' && !payload.needReply && !payload.to) {
-          const now = Date.now();
-          if (now - this.lastNtfyPresenceAt < 15000) return;
-          this.lastNtfyPresenceAt = now;
-        }
-        fetch(`${NTFY_BASE}/${this._ntfyTopic()}`, {
-          method: 'POST',
-          body: json,
-        }).catch(() => {});
-      } else if (payload.kind === 'presence' && payload.needReply) {
-        const now = Date.now();
-        if (now - this.lastNtfyPresenceAt >= 15000) {
-          this.lastNtfyPresenceAt = now;
-          fetch(`${NTFY_BASE}/${this._ntfyTopic()}`, {
+      if (this.mqtt && this.mqtt.connected) {
+        this.mqtt.publish(this._mqttTopic(room), json);
+      }
+
+      if (room === this.roomCode && this.ntfySource && this.ntfySource.readyState === EventSource.OPEN) {
+        const targetNeedsNtfy = targetDisc?.via === 'ntfy';
+        const mqttDown = !this.mqtt?.connected;
+
+        if (mqttDown || targetNeedsNtfy) {
+          if (payload.kind === 'presence' && !payload.needReply && !payload.to) {
+            const now = Date.now();
+            if (now - this.lastNtfyPresenceAt < 15000) continue;
+            this.lastNtfyPresenceAt = now;
+          }
+          fetch(`${NTFY_BASE}/${this._ntfyTopic(room)}`, {
             method: 'POST',
             body: json,
           }).catch(() => {});
+        } else if (payload.kind === 'presence' && payload.needReply) {
+          const now = Date.now();
+          if (now - this.lastNtfyPresenceAt >= 15000) {
+            this.lastNtfyPresenceAt = now;
+            fetch(`${NTFY_BASE}/${this._ntfyTopic(room)}`, {
+              method: 'POST',
+              body: json,
+            }).catch(() => {});
+          }
         }
       }
     }
   }
 
-  _announcePresence(needReply = false) {
-    this._sendSignal({ kind: 'presence', needReply, ts: Date.now() });
+  _announcePresence(needReply = false, specificRoom = null) {
+    this._sendSignal({ kind: 'presence', needReply, ts: Date.now() }, specificRoom);
   }
 
-  _startBroadcastChannel() {
-    if (typeof BroadcastChannel === 'undefined') return;
+  _openBroadcastChannelFor(room) {
+    if (typeof BroadcastChannel === 'undefined' || this.bcMap.has(room)) return;
     try {
-      this.bc = new BroadcastChannel(`radarshare-v3-${this.roomCode}`);
-      this.bc.onmessage = (ev) => {
-        if (ev.data) this._handleSignalMessage(ev.data, 'bc');
+      const bc = new BroadcastChannel(`radarshare-v3-${room}`);
+      bc.onmessage = (ev) => {
+        if (ev.data) this._handleSignalMessage(ev.data, 'bc', room);
       };
-      this._announcePresence(true);
+      this.bcMap.set(room, bc);
+      this._announcePresence(true, room);
     } catch {}
   }
 
@@ -597,14 +634,23 @@ export class WebRTCMesh {
       `rs_${this.peerId}_${Math.random().toString(36).slice(2, 6)}`,
       () => {
         if (epoch !== this.roomEpoch || this.mqtt !== client) return;
-        client.subscribe(this._mqttTopic());
+        for (const room of this._allRooms()) {
+          client.subscribe(this._mqttTopic(room));
+        }
         this._announcePresence(true);
+        setTimeout(() => {
+          if (epoch === this.roomEpoch && this.mqtt === client && client.connected) {
+            this._announcePresence(true);
+          }
+        }, 600);
         this._emitStatus('ready', 'Ready');
       },
-      (_topic, msgStr) => {
+      (topic, msgStr) => {
         if (epoch !== this.roomEpoch) return;
         try {
-          this._handleSignalMessage(JSON.parse(msgStr), 'mqtt');
+          const parsed = JSON.parse(msgStr);
+          const roomFromTopic = topic.split('/')[2] || this.roomCode;
+          this._handleSignalMessage(parsed, 'mqtt', parsed.room || roomFromTopic);
         } catch {}
       },
       () => {
@@ -614,7 +660,7 @@ export class WebRTCMesh {
             if (epoch === this.roomEpoch && this.started) {
               this._startMqttDiscovery(epoch);
             }
-          }, 2500);
+          }, 2000);
         }
       }
     );
@@ -629,7 +675,7 @@ export class WebRTCMesh {
         if (epoch === this.roomEpoch && this.started && !this.mqtt) {
           this._startMqttDiscovery(epoch);
         }
-      }, 2000);
+      }, 1500);
     }
   }
 
@@ -645,7 +691,7 @@ export class WebRTCMesh {
           return;
         }
         this._emitStatus('ready', 'Ready');
-        this._announcePresence(true);
+        this._announcePresence(true, this.roomCode);
       };
 
       es.onmessage = (ev) => {
@@ -654,20 +700,20 @@ export class WebRTCMesh {
           const wrapper = JSON.parse(ev.data);
           if (wrapper?.event === 'message' && wrapper.message) {
             const payload = JSON.parse(wrapper.message);
-            this._handleSignalMessage(payload, 'ntfy');
+            this._handleSignalMessage(payload, 'ntfy', payload.room || this.roomCode);
           }
         } catch {}
       };
 
       es.onerror = () => {
         if (epoch === this.roomEpoch && !this.mqtt?.connected) {
-          this._emitStatus('offline-ready', 'Offline Mode');
+          this._emitStatus('offline-ready', 'Offline');
         }
       };
     } catch {}
   }
 
-  async _handleSignalMessage(msg, via = 'mqtt') {
+  async _handleSignalMessage(msg, via = 'mqtt', room = this.roomCode) {
     if (!msg || !msg.from || msg.from === this.peerId) return;
     if (msg.to && msg.to !== this.peerId) return;
 
@@ -706,6 +752,7 @@ export class WebRTCMesh {
       deviceName: remoteName,
       lastSeen: Date.now(),
       via: existingDisc?.via === 'bc' ? 'bc' : via,
+      room: existingDisc?.room || room || this.roomCode,
       autoRetried: existingDisc?.autoRetried || false,
     });
     if (isNewDisc || existingDisc.deviceName !== remoteName) {
@@ -714,7 +761,7 @@ export class WebRTCMesh {
 
     if (msg.kind === 'presence') {
       if (msg.needReply) {
-        this._sendSignal({ kind: 'presence', to: remoteId, needReply: false });
+        this._sendSignal({ kind: 'presence', to: remoteId, needReply: false }, room);
       }
       if (!this.peers.has(remoteId) && !this.pendingConnections.has(remoteId)) {
         if (this.peerId < remoteId) {
@@ -729,7 +776,7 @@ export class WebRTCMesh {
             ) {
               this._initiatePeerConnection(remoteId, remoteName);
             }
-          }, 3000);
+          }, 1800);
         }
       }
       return;
@@ -1112,8 +1159,8 @@ export class WebRTCMesh {
   }
 
   _scheduleRouteDetection(peerId) {
-    setTimeout(() => this._detectPeerRoute(peerId), 500);
-    setTimeout(() => this._detectPeerRoute(peerId), 2000);
+    setTimeout(() => this._detectPeerRoute(peerId), 400);
+    setTimeout(() => this._detectPeerRoute(peerId), 1800);
   }
 
   async _detectPeerRoute(peerId) {

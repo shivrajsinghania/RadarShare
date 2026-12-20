@@ -1,10 +1,10 @@
 /**
  * RadarShare — Main Application Orchestrator
- * Wires WebRTCMesh, PreviewEngine, TelemetryDashboard, OpticalBeam,
- * Theme Toggle (Light/Dark), PWA Install/SW, Pair QR Modal, and Web Share Target.
+ * Instant (<1s) Dual-Room Discovery (Wi-Fi Auto-Room + Remembered Paired Room),
+ * 1-Click Send on Device Bubbles, Drag-and-Drop Anywhere, Light & Dark Themes.
  */
 
-import { WebRTCMesh, detectDeviceName, detectAutoRoomCode } from './webrtc-mesh.js';
+import { WebRTCMesh, detectDeviceName, detectAutoRoomCode, sanitizeRoomSlug } from './webrtc-mesh.js';
 import { PreviewEngine } from './preview-engine.js';
 import { TelemetryDashboard, formatBytes } from './telemetry.js';
 import { OpticalBeam } from './optical-beam.js';
@@ -12,6 +12,8 @@ import { OpticalBeam } from './optical-beam.js';
 const STORAGE_KEYS = {
   DEVICE_NAME: 'radarshare.deviceName',
   THEME: 'radarshare.theme',
+  PAIRED_ROOM: 'radarshare.pairedRoom',
+  LAST_AUTO_ROOM: 'radarshare.lastAutoRoom',
 };
 
 const SHARE_DB_NAME = 'radarshare-share-db';
@@ -23,19 +25,18 @@ const QRCODE_CDN = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.m
 // ---------------------------------------------------------------------------
 
 const el = {
-  installBanner: document.getElementById('install-banner'),
   installBtn: document.getElementById('install-btn'),
-  installDismissBtn: document.getElementById('install-dismiss-btn'),
-
   themeToggleBtn: document.getElementById('theme-toggle-btn'),
   metaThemeColor: document.getElementById('meta-theme-color'),
   deviceNameInput: document.getElementById('device-name-input'),
   pairQrBtn: document.getElementById('pair-qr-btn'),
   emptyQrBtn: document.getElementById('empty-qr-btn'),
+  roomPillBtn: document.getElementById('room-pill-btn'),
+  roomPillPrefix: document.getElementById('room-pill-prefix'),
   roomCodeInput: document.getElementById('room-code-input'),
   joinRoomBtn: document.getElementById('join-room-btn'),
-  inlineRoomInput: document.getElementById('inline-room-input'),
-  inlineJoinRoomBtn: document.getElementById('inline-join-room-btn'),
+  pairedResetRow: document.getElementById('paired-reset-row'),
+  resetPairedRoomBtn: document.getElementById('reset-paired-room-btn'),
   copyRoomLinkBtn: document.getElementById('copy-room-link-btn'),
   openTestTabBtn: document.getElementById('open-test-tab-btn'),
   emptyRoomLabel: document.getElementById('empty-room-label'),
@@ -49,6 +50,8 @@ const el = {
 
   dropZone: document.getElementById('drop-zone'),
   fileInput: document.getElementById('file-input'),
+  radarHeaderBar: document.getElementById('radar-header-bar'),
+  pickFilesBtn: document.getElementById('pick-files-btn'),
   queuedFileBar: document.getElementById('queued-file-bar'),
   queuedFileInfo: document.getElementById('queued-file-info'),
   queuedFileList: document.getElementById('queued-file-list'),
@@ -139,6 +142,8 @@ const state = {
   deferredInstallPrompt: null,
   isBroadcasting: false,
   currentRoom: 'NEARBY',
+  pairedRoom: '',
+  directTargetPeerId: null, // Set when user clicks a specific device bubble to pick & send immediately
 };
 
 // ---------------------------------------------------------------------------
@@ -152,7 +157,7 @@ function applyTheme(theme) {
     localStorage.setItem(STORAGE_KEYS.THEME, next);
   } catch {}
   if (el.metaThemeColor) {
-    el.metaThemeColor.setAttribute('content', next === 'dark' ? '#0b0f17' : '#f5f7fb');
+    el.metaThemeColor.setAttribute('content', next === 'dark' ? '#070b14' : '#f4f7fc');
   }
   if (el.themeToggleBtn) {
     el.themeToggleBtn.title = next === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode';
@@ -179,7 +184,7 @@ function showToast(message, type = 'info') {
   setTimeout(() => {
     toast.classList.add('toast-leaving');
     setTimeout(() => toast.remove(), 220);
-  }, 3400);
+  }, 3200);
 }
 
 function loadScriptOnce(src) {
@@ -208,6 +213,18 @@ async function copyText(text, label) {
     showToast(`${label} copied`, 'success');
   } catch {
     showToast(`Could not copy ${label}`, 'error');
+  }
+}
+
+function syncRoomUi() {
+  if (el.emptyRoomLabel) el.emptyRoomLabel.textContent = state.currentRoom;
+  if (el.roomCodeInput) el.roomCodeInput.value = state.currentRoom;
+  if (el.pairLinkInput) el.pairLinkInput.value = getRoomShareUrl();
+  if (el.roomPillPrefix) {
+    el.roomPillPrefix.textContent = state.pairedRoom ? 'Paired' : 'Wi‑Fi Room';
+  }
+  if (el.pairedResetRow) {
+    el.pairedResetRow.hidden = !state.pairedRoom;
   }
 }
 
@@ -249,18 +266,42 @@ const opticalBeam = new OpticalBeam({
   onToast: (msg, type) => showToast(msg, type),
 });
 
+// Determine initial room INSTANTLY (0ms wait — never block boot on ipify!)
 const initialDeviceName =
   localStorage.getItem(STORAGE_KEYS.DEVICE_NAME) || detectDeviceName();
-const urlRoom = new URLSearchParams(window.location.search).get('room');
-state.currentRoom = (urlRoom || 'NEARBY').trim().toUpperCase();
+const urlRoomRaw = new URLSearchParams(window.location.search).get('room');
+const savedPairedRoom = localStorage.getItem(STORAGE_KEYS.PAIRED_ROOM) || '';
+const cachedAutoRoom = localStorage.getItem(STORAGE_KEYS.LAST_AUTO_ROOM) || '';
+
+if (urlRoomRaw) {
+  const cleanUrlRoom = sanitizeRoomSlug(urlRoomRaw);
+  state.currentRoom = cleanUrlRoom;
+  // Remember this room automatically so the user NEVER has to scan QR again!
+  state.pairedRoom = cleanUrlRoom;
+  try {
+    localStorage.setItem(STORAGE_KEYS.PAIRED_ROOM, cleanUrlRoom);
+  } catch {}
+} else if (savedPairedRoom) {
+  state.pairedRoom = sanitizeRoomSlug(savedPairedRoom);
+  state.currentRoom = state.pairedRoom;
+} else if (cachedAutoRoom) {
+  state.currentRoom = sanitizeRoomSlug(cachedAutoRoom);
+} else {
+  state.currentRoom = 'NEARBY';
+}
 
 el.deviceNameInput.value = initialDeviceName;
-if (el.roomCodeInput) el.roomCodeInput.value = state.currentRoom;
-if (el.emptyRoomLabel) el.emptyRoomLabel.textContent = state.currentRoom;
+syncRoomUi();
+
+const extraInitialRooms = [];
+if (cachedAutoRoom && cachedAutoRoom !== state.currentRoom) {
+  extraInitialRooms.push(cachedAutoRoom);
+}
 
 const mesh = new WebRTCMesh({
   deviceName: initialDeviceName,
   roomCode: state.currentRoom,
+  extraRooms: extraInitialRooms,
   onPeersChanged: (peers) => renderPeers(peers),
   onStatusChange: (status, message) => updateConnectionStatus(status, message),
   onPeerRouteInfo: (peerId, routeType) => {
@@ -343,7 +384,7 @@ function updateConnectionStatus(status, message) {
 }
 
 // ---------------------------------------------------------------------------
-// Devices List Rendering
+// Radar Device Bubbles Rendering (Click to Send + Drop on Device)
 // ---------------------------------------------------------------------------
 
 function getDeviceGlyph(name = '') {
@@ -370,65 +411,83 @@ function renderPeers(peers) {
     }
   }
 
-  el.peerCount.textContent = String(peers.length);
-  el.radarEmptyState.hidden = peers.length > 0;
-  if (el.selectAllPeersBtn) {
-    el.selectAllPeersBtn.hidden = peers.length < 2;
-  }
+  if (el.peerCount) el.peerCount.textContent = String(peers.length);
+  if (el.radarEmptyState) el.radarEmptyState.hidden = peers.length > 0;
+  if (el.radarHeaderBar) el.radarHeaderBar.hidden = peers.length === 0;
+  if (el.selectAllPeersBtn) el.selectAllPeersBtn.hidden = peers.length < 2;
+
   el.radarList.innerHTML = '';
 
   peers.forEach((peer) => {
     const isSelected = state.selectedPeerIds.has(peer.peerId);
     const isReady = peer.open;
 
-    const card = document.createElement('button');
-    card.type = 'button';
-    card.className = `peer-card${isSelected ? ' selected' : ''}`;
-    card.setAttribute('role', 'listitem');
-    card.setAttribute('aria-pressed', String(isSelected));
+    const node = document.createElement('button');
+    node.type = 'button';
+    node.className = `peer-node${isReady ? ' is-ready' : ''}${isSelected ? ' selected' : ''}`;
+    node.setAttribute('role', 'listitem');
+    node.title = isReady
+      ? `Click or drop files to send to ${peer.deviceName}`
+      : `Connecting to ${peer.deviceName}…`;
 
-    let badgeLabel = 'Connecting…';
-    let badgeClass = '';
-    if (isReady) {
-      badgeLabel = peer.routeType === 'lan' ? 'Same Wi‑Fi' : 'Connected';
-      badgeClass = 'badge-lan';
-    }
+    const statusText = isReady
+      ? (peer.routeType === 'lan' ? 'Same Wi‑Fi' : 'Connected')
+      : 'Connecting…';
 
-    card.innerHTML = `
-      <div class="peer-avatar" aria-hidden="true">${getDeviceGlyph(peer.deviceName)}</div>
-      <div class="peer-info">
-        <div class="peer-name"></div>
-        <div class="peer-meta">
-          <span class="peer-badge ${badgeClass}">${badgeLabel}</span>
-        </div>
+    node.innerHTML = `
+      <div class="peer-node-avatar" aria-hidden="true">
+        <span>${getDeviceGlyph(peer.deviceName)}</span>
+        <span class="peer-node-dot"></span>
       </div>
-      <div class="peer-check" aria-hidden="true">${isSelected ? '✓' : ''}</div>
+      <div class="peer-node-name"></div>
+      <div class="peer-node-sub">${statusText}</div>
+      <div class="peer-node-action">${isReady ? 'Click to Send' : 'Tap to Retry'}</div>
     `;
-    card.querySelector('.peer-name').textContent = peer.deviceName || 'Nearby Device';
+    node.querySelector('.peer-node-name').textContent = peer.deviceName || 'Nearby Device';
 
-    if (!isReady) {
-      const retrySpan = document.createElement('span');
-      retrySpan.className = 'link-btn';
-      retrySpan.textContent = 'Retry';
-      retrySpan.addEventListener('click', (e) => {
-        e.stopPropagation();
+    // Click device bubble -> if ready, immediately pick files & send to this device!
+    // If files are already queued, send queued files to this device.
+    node.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!isReady) {
         mesh.retryPeerConnection(peer.peerId);
-        showToast(`Retrying connection to ${peer.deviceName}…`, 'info');
-      });
-      card.querySelector('.peer-meta').appendChild(retrySpan);
-    }
-
-    card.addEventListener('click', () => {
-      if (state.selectedPeerIds.has(peer.peerId)) {
-        state.selectedPeerIds.delete(peer.peerId);
-      } else {
-        state.selectedPeerIds.add(peer.peerId);
+        showToast(`Retrying ${peer.deviceName}…`, 'info');
+        return;
       }
-      renderPeers(mesh.getPeers());
-      updateBroadcastButton();
+
+      if (state.queuedFiles.length > 0) {
+        sendFilesToPeers(state.queuedFiles, [peer.peerId]);
+      } else {
+        state.directTargetPeerId = peer.peerId;
+        el.fileInput.click();
+      }
     });
 
-    el.radarList.appendChild(card);
+    // Drop directly onto a specific device bubble -> send immediately to it!
+    node.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      node.classList.add('drag-target');
+    });
+    node.addEventListener('dragleave', () => {
+      node.classList.remove('drag-target');
+    });
+    node.addEventListener('drop', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      node.classList.remove('drag-target');
+      el.dropZone?.classList.remove('drag-over');
+      const dropped = Array.from(e.dataTransfer?.files || []).filter((f) => f && f.size >= 0);
+      if (!dropped.length) return;
+      if (isReady) {
+        sendFilesToPeers(dropped, [peer.peerId]);
+      } else {
+        queueFiles(dropped, false);
+        showToast(`${peer.deviceName} is still connecting — files queued`, 'info');
+      }
+    });
+
+    el.radarList.appendChild(node);
   });
 
   updateSelectAllButton(peers);
@@ -447,7 +506,6 @@ function updateBroadcastButton() {
   const readySelected = peers.filter(
     (p) => p.open && state.selectedPeerIds.has(p.peerId)
   );
-  const anySelected = state.selectedPeerIds.size > 0;
   const hasFiles = state.queuedFiles.length > 0;
 
   if (state.isBroadcasting) {
@@ -462,15 +520,12 @@ function updateBroadcastButton() {
   } else if (readySelected.length > 1) {
     el.broadcastBtn.disabled = false;
     el.broadcastBtn.textContent = `Send to ${readySelected.length} Devices`;
-  } else if (anySelected) {
+  } else if (peers.length > 0) {
     el.broadcastBtn.disabled = true;
-    el.broadcastBtn.textContent = 'Connecting device…';
-  } else if (peers.length === 0) {
-    el.broadcastBtn.disabled = true;
-    el.broadcastBtn.textContent = 'Waiting for device…';
+    el.broadcastBtn.textContent = 'Connecting…';
   } else {
     el.broadcastBtn.disabled = true;
-    el.broadcastBtn.textContent = 'Select a Device';
+    el.broadcastBtn.textContent = 'Waiting for device…';
   }
 }
 
@@ -557,7 +612,7 @@ function renderReceivedFiles() {
 }
 
 // ---------------------------------------------------------------------------
-// File Queue & Send
+// File Queue & Instant Send
 // ---------------------------------------------------------------------------
 
 function renderQueuedFiles() {
@@ -625,14 +680,9 @@ function clearQueuedFiles() {
   renderQueuedFiles();
 }
 
-async function handleBroadcast() {
-  if (state.isBroadcasting || !state.queuedFiles.length) return;
-  const readyPeerIds = mesh
-    .getPeers()
-    .filter((p) => p.open && state.selectedPeerIds.has(p.peerId))
-    .map((p) => p.peerId);
-
-  if (!readyPeerIds.length) {
+async function sendFilesToPeers(files, targetPeerIds) {
+  if (state.isBroadcasting || !files.length) return;
+  if (!targetPeerIds.length) {
     showToast('Wait for a device to connect first.', 'info');
     return;
   }
@@ -643,8 +693,8 @@ async function handleBroadcast() {
 
   let sentCount = 0;
   try {
-    for (const file of state.queuedFiles) {
-      const results = await mesh.broadcastFile(file, readyPeerIds);
+    for (const file of files) {
+      const results = await mesh.broadcastFile(file, targetPeerIds);
       let fileOk = false;
       for (const res of results) {
         if (res.status === 'fulfilled') {
@@ -659,10 +709,7 @@ async function handleBroadcast() {
       if (fileOk) sentCount++;
     }
     if (sentCount > 0) {
-      showToast(
-        `Sent ${sentCount} file${sentCount > 1 ? 's' : ''}`,
-        'success'
-      );
+      showToast(`Sent ${sentCount} file${sentCount > 1 ? 's' : ''}`, 'success');
     }
   } catch (err) {
     showToast(err?.message || 'Send failed', 'error');
@@ -672,17 +719,23 @@ async function handleBroadcast() {
   }
 }
 
+async function handleBroadcast() {
+  const readyPeerIds = mesh
+    .getPeers()
+    .filter((p) => p.open && state.selectedPeerIds.has(p.peerId))
+    .map((p) => p.peerId);
+  await sendFilesToPeers(state.queuedFiles, readyPeerIds);
+}
+
 // ---------------------------------------------------------------------------
-// Pair QR Modal ("Connect Phone")
+// Pair Phone Once Modal
 // ---------------------------------------------------------------------------
 
 async function openPairModal() {
   if (!el.pairModal) return;
   el.pairModal.hidden = false;
-  const url = getRoomShareUrl();
-  if (el.pairLinkInput) el.pairLinkInput.value = url;
-  if (el.roomCodeInput) el.roomCodeInput.value = state.currentRoom;
-  await renderPairQr(url);
+  syncRoomUi();
+  await renderPairQr(getRoomShareUrl());
 }
 
 function closePairModal() {
@@ -720,7 +773,7 @@ async function renderPairQr(url) {
       }
     }
   } catch {
-    // QR failed offline before cached; link input still visible
+    // Offline fallback: link input still visible
   }
 }
 
@@ -739,6 +792,7 @@ function closeSdpModal() {
 function wireModals() {
   el.pairQrBtn?.addEventListener('click', openPairModal);
   el.emptyQrBtn?.addEventListener('click', openPairModal);
+  el.roomPillBtn?.addEventListener('click', openPairModal);
   el.pairCloseBtn?.addEventListener('click', closePairModal);
   el.pairModal?.addEventListener('click', (e) => {
     if (e.target === el.pairModal) closePairModal();
@@ -896,11 +950,11 @@ function registerServiceWorker() {
   });
 }
 
-function wireInstallBanner() {
+function wireInstallButton() {
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     state.deferredInstallPrompt = e;
-    el.installBanner.hidden = false;
+    if (el.installBtn) el.installBtn.hidden = false;
   });
 
   el.installBtn?.addEventListener('click', async () => {
@@ -908,35 +962,53 @@ function wireInstallBanner() {
     state.deferredInstallPrompt.prompt();
     await state.deferredInstallPrompt.userChoice;
     state.deferredInstallPrompt = null;
-    el.installBanner.hidden = true;
-  });
-
-  el.installDismissBtn?.addEventListener('click', () => {
-    el.installBanner.hidden = true;
+    el.installBtn.hidden = true;
   });
 
   window.addEventListener('appinstalled', () => {
     state.deferredInstallPrompt = null;
-    el.installBanner.hidden = true;
+    if (el.installBtn) el.installBtn.hidden = true;
   });
 }
 
 // ---------------------------------------------------------------------------
-// Events & Boot
+// Room Switching & Persistent Pairing
 // ---------------------------------------------------------------------------
 
-async function switchRoom(nextRoom) {
-  const code = (nextRoom || 'NEARBY').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '-').slice(0, 24) || 'NEARBY';
+async function switchRoom(nextRoom, rememberAsPaired = true) {
+  const code = sanitizeRoomSlug(nextRoom);
   state.currentRoom = code;
-  if (el.roomCodeInput) el.roomCodeInput.value = code;
-  if (el.inlineRoomInput) el.inlineRoomInput.value = '';
-  if (el.emptyRoomLabel) el.emptyRoomLabel.textContent = code;
-  if (el.pairLinkInput) el.pairLinkInput.value = getRoomShareUrl();
-  await mesh.setRoomCode(code);
+  if (rememberAsPaired) {
+    state.pairedRoom = code;
+    try {
+      localStorage.setItem(STORAGE_KEYS.PAIRED_ROOM, code);
+    } catch {}
+  }
+  syncRoomUi();
+  await mesh.setRoomCode(code, true);
   if (el.pairModal && !el.pairModal.hidden) {
     await renderPairQr(getRoomShareUrl());
   }
 }
+
+async function resetPairedRoom() {
+  state.pairedRoom = '';
+  try {
+    localStorage.removeItem(STORAGE_KEYS.PAIRED_ROOM);
+  } catch {}
+  const autoRoom = await detectAutoRoomCode();
+  state.currentRoom = autoRoom;
+  syncRoomUi();
+  await mesh.setRoomCode(autoRoom, false);
+  if (el.pairModal && !el.pairModal.hidden) {
+    await renderPairQr(getRoomShareUrl());
+  }
+  showToast('Switched back to Wi‑Fi auto-discovery', 'info');
+}
+
+// ---------------------------------------------------------------------------
+// Events & Fast Boot
+// ---------------------------------------------------------------------------
 
 function wireEvents() {
   el.themeToggleBtn?.addEventListener('click', toggleTheme);
@@ -952,33 +1024,18 @@ function wireEvents() {
   });
 
   el.joinRoomBtn?.addEventListener('click', async () => {
-    await switchRoom(el.roomCodeInput?.value);
-    showToast(`Joined room ${state.currentRoom}`, 'info');
+    await switchRoom(el.roomCodeInput?.value, true);
+    showToast(`Saved room ${state.currentRoom} — auto-connects next time`, 'success');
   });
 
   el.roomCodeInput?.addEventListener('keydown', async (e) => {
     if (e.key === 'Enter') {
-      await switchRoom(el.roomCodeInput?.value);
-      showToast(`Joined room ${state.currentRoom}`, 'info');
+      await switchRoom(el.roomCodeInput?.value, true);
+      showToast(`Saved room ${state.currentRoom} — auto-connects next time`, 'success');
     }
   });
 
-  el.inlineJoinRoomBtn?.addEventListener('click', async () => {
-    const val = el.inlineRoomInput?.value?.trim();
-    if (!val) return;
-    await switchRoom(val);
-    showToast(`Joined room ${state.currentRoom}`, 'info');
-  });
-
-  el.inlineRoomInput?.addEventListener('keydown', async (e) => {
-    if (e.key === 'Enter') {
-      const val = el.inlineRoomInput?.value?.trim();
-      if (!val) return;
-      await switchRoom(val);
-      showToast(`Joined room ${state.currentRoom}`, 'info');
-    }
-  });
-
+  el.resetPairedRoomBtn?.addEventListener('click', resetPairedRoom);
   el.copyRoomLinkBtn?.addEventListener('click', () => copyText(getRoomShareUrl(), 'Room link'));
 
   el.openTestTabBtn?.addEventListener('click', () => {
@@ -986,37 +1043,59 @@ function wireEvents() {
   });
 
   let appendNextPick = false;
-  el.dropZone.addEventListener('click', () => {
+  el.pickFilesBtn?.addEventListener('click', () => {
+    state.directTargetPeerId = null;
     appendNextPick = false;
     el.fileInput.click();
   });
-  el.dropZone.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      appendNextPick = false;
-      el.fileInput.click();
-    }
-  });
+
   el.addMoreFilesBtn?.addEventListener('click', () => {
+    state.directTargetPeerId = null;
     appendNextPick = true;
     el.fileInput.click();
   });
+
   el.fileInput.addEventListener('change', () => {
-    queueFiles(el.fileInput.files, appendNextPick);
+    const picked = Array.from(el.fileInput.files || []).filter((f) => f && f.size >= 0);
+    el.fileInput.value = '';
+    if (!picked.length) {
+      state.directTargetPeerId = null;
+      return;
+    }
+
+    if (state.directTargetPeerId) {
+      const targetId = state.directTargetPeerId;
+      state.directTargetPeerId = null;
+      sendFilesToPeers(picked, [targetId]);
+      return;
+    }
+
+    queueFiles(picked, appendNextPick);
     appendNextPick = false;
   });
 
+  // Drag & drop anywhere on the radar stage
   el.dropZone.addEventListener('dragover', (e) => {
     e.preventDefault();
     el.dropZone.classList.add('drag-over');
   });
-  el.dropZone.addEventListener('dragleave', () => {
-    el.dropZone.classList.remove('drag-over');
+  el.dropZone.addEventListener('dragleave', (e) => {
+    if (!el.dropZone.contains(e.relatedTarget)) {
+      el.dropZone.classList.remove('drag-over');
+    }
   });
   el.dropZone.addEventListener('drop', (e) => {
     e.preventDefault();
     el.dropZone.classList.remove('drag-over');
-    if (e.dataTransfer?.files?.length) queueFiles(e.dataTransfer.files, state.queuedFiles.length > 0);
+    const dropped = Array.from(e.dataTransfer?.files || []).filter((f) => f && f.size >= 0);
+    if (!dropped.length) return;
+
+    const readyPeers = mesh.getPeers().filter((p) => p.open);
+    if (readyPeers.length === 1 && state.queuedFiles.length === 0) {
+      sendFilesToPeers(dropped, [readyPeers[0].peerId]);
+    } else {
+      queueFiles(dropped, state.queuedFiles.length > 0);
+    }
   });
 
   el.clearFileBtn.addEventListener('click', clearQueuedFiles);
@@ -1049,7 +1128,7 @@ function wireEvents() {
   });
 
   wireModals();
-  wireInstallBanner();
+  wireInstallButton();
 
   window.addEventListener('beforeunload', () => {
     mesh.destroy();
@@ -1063,18 +1142,27 @@ async function boot() {
   registerServiceWorker();
   wireEvents();
   opticalBeam.init?.();
-  await consumeSharedFilesIfPresent();
+  consumeSharedFilesIfPresent();
 
-  // If no explicit ?room= was passed, auto-match devices on the same network/hotspot IP
-  if (!urlRoom) {
-    const autoRoom = await detectAutoRoomCode();
-    state.currentRoom = autoRoom;
-    if (el.roomCodeInput) el.roomCodeInput.value = autoRoom;
-    if (el.emptyRoomLabel) el.emptyRoomLabel.textContent = autoRoom;
-    mesh.roomCode = autoRoom;
-  }
+  // Start signaling IMMEDIATELY (0ms delay!)
+  mesh.start();
 
-  await mesh.start();
+  // Detect Wi-Fi public IP room in the background (never blocks startup!)
+  detectAutoRoomCode().then((autoRoom) => {
+    if (!autoRoom || autoRoom === 'NEARBY') return;
+    try {
+      localStorage.setItem(STORAGE_KEYS.LAST_AUTO_ROOM, autoRoom);
+    } catch {}
+
+    if (state.pairedRoom) {
+      // Keep paired room primary AND also listen on Wi-Fi room simultaneously!
+      mesh.addRoom(autoRoom);
+    } else if (autoRoom !== state.currentRoom) {
+      state.currentRoom = autoRoom;
+      syncRoomUi();
+      mesh.setRoomCode(autoRoom, false);
+    }
+  });
 }
 
 boot();
